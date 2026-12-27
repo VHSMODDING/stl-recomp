@@ -11,6 +11,7 @@
  * folder is drive C:, and the registry holds what the installer wrote.
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -167,6 +168,24 @@ static void *watchdog(void *arg) {
     return NULL;
 }
 
+/* Use the installer-generated save menus as a set. Keep the disc files
+ * unchanged and match full strings so myconfig.cfg stays independent. */
+static void bind_save_menus(uint32_t base, uint32_t span) {
+    if (access("stlsav.cfg", R_OK) || access("ui/stl_menu.xml", R_OK) ||
+        access("ui/stl_ctrl.xml", R_OK) || access("ui/stl_pause.xml", R_OK)) return;
+    char *image = hle_ptr(base);
+    for (size_t i = 1; i + sizeof "mainmenu.xml" <= span; i++) {
+        char *p = image + i;
+        if (p[-1]) continue;
+        if (!memcmp(p, "config.cfg", sizeof "config.cfg"))
+            memcpy(p, "stlsav.cfg", sizeof "config.cfg");
+        else if (!memcmp(p, "mainmenu.xml", sizeof "mainmenu.xml"))
+            memcpy(p, "stl_menu.xml", sizeof "mainmenu.xml");
+        else if (!memcmp(p, "controls.xml", sizeof "controls.xml"))
+            memcpy(p, "stl_ctrl.xml", sizeof "controls.xml");
+    }
+}
+
 /* ---- the display mode ------------------------------------------------------
  * The game keeps its mode in its profile (Admiral.PRF), and has none before
  * the first time its Video options are saved: then 1024x768. The host keeps
@@ -300,12 +319,26 @@ __attribute__((visibility("default"))) int stl_main(int argc, char **argv) {
     seed_registry();
     hle_set_drive('C', game_full);
     {   /* the user's folders (SHGetFolderPathA): drive U:, beside the game */
-        static char user[PATH_MAX + 8];
-        char *slash = strrchr(game_full, '/');
-        const char *env = getenv("STL_USER");      /* tests: a folder of their own, no saves */
-        if (env && *env) snprintf(user, sizeof user, "%s", env);
-        else snprintf(user, sizeof user, "%.*s/User", slash ? (int)(slash - game_full) : 1, game_full);
-        mkdir(user, 0755);
+        /* Resolve relative profile paths before chdir(game_full). Otherwise
+         * settings and campaign files can end up under different roots. */
+        static char user[PATH_MAX];
+        char sibling[PATH_MAX + 8];
+        const char *path = getenv("STL_USER");
+        if (!path || !*path) {
+            const char *slash = strrchr(game_full, '/');
+            snprintf(sibling, sizeof sibling, "%.*s/User", (int)(slash - game_full), game_full);
+            path = sibling;
+        }
+        if ((mkdir(path, 0755) && errno != EEXIST) || !realpath(path, user) ||
+            access(user, R_OK | W_OK | X_OK)) {
+            fprintf(stderr, "cannot access user folder %s: %s\n", path, strerror(errno));
+            return 1;
+        }
+        struct stat info;
+        if (stat(user, &info) || !S_ISDIR(info.st_mode)) {
+            fprintf(stderr, "not a user folder: %s\n", user);
+            return 1;
+        }
         stl_set_user_root(user);
         stl_language_init(user, language);
         snprintf(g_mode_file, sizeof g_mode_file, "%s/resolution.txt", user);
@@ -324,6 +357,7 @@ __attribute__((visibility("default"))) int stl_main(int argc, char **argv) {
     }
 
     if (chdir(game_full) != 0) { fprintf(stderr, "cannot enter %s\n", game_full); return 1; }
+    bind_save_menus(g_stl_mod[0].img.base, g_stl_mod[0].img.span);
     stl_language_bind(g_stl_mod[0].img.base, g_stl_mod[0].img.span);
     /* The game takes its mouse non-exclusively, draws its own cursor and
      * turns the camera by DirectInput's relative axes: give it the mouse's

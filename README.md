@@ -141,6 +141,18 @@ campaign objectives and tutorial text. Voices and movies retain their original
 audio. After editing the catalog, run
 `python3 tools/install/languages.py DIR/game` to refresh the files.
 
+### Campaign saves
+
+During a campaign mission, open the pause menu and choose **Save**.
+Use **Campaign → Load Game** to select a manual save, including after a
+restart. **Continue** uses the separate campaign autosave. The game decides
+when a mission can be saved.
+
+Back up the whole `User/My Documents/STLSave` folder while the game is
+closed. Manual saves use `IG_*.sav`. The local launcher keeps this folder
+under `work/local`. With `STL_USER`, the profile path is resolved from the
+launch directory before the host enters the game directory.
+
 ### Controls
 
 The game's own keys and mouse are as on Windows; Options, Game/Controls
@@ -343,7 +355,9 @@ together, so run it when the lock moves.
 
 On a Mac, `tools/dxso/build.sh && work/dxso_test` draws hand-made shaders on
 the GPU and checks the numbers; CI runs that too. `tools/test/smoke.sh`
-needs the game (Playing it, above).
+needs the game (Playing it, above). With an installed copy,
+`tools/test/saves.sh DIR/build/host/stl DIR/game` exercises a save and reload
+in two processes with a separate profile under `work/`.
 
 Before a tag, on a computer with the game, one command builds this checkout
 with the locked pcrecomp in `work/release-check` and tests it all: the two

@@ -59,6 +59,7 @@ sys.path.insert(0, os.path.join(REPO, 'tools', 'disc'))
 
 sys.path.insert(0, HERE)
 import languages  # noqa: E402
+import saves  # noqa: E402
 import cab  # noqa: E402
 import iso  # noqa: E402
 import isstream  # noqa: E402
@@ -275,7 +276,7 @@ class Install:
                              *(os.path.join(gen, n) for n in ('analyse.py', 'data_code_ptrs.py', 'modules.py',
                                                               'rebase.py')))
         lift = tree_hash(os.path.join(tools, 'lift'), os.path.join(REPO, 'run_lift.py'))
-        host = tree_hash(languages.__file__, str(languages.CATALOG), os.path.join(REPO, 'CMakeLists.txt'), os.path.join(REPO, 'src'),
+        host = tree_hash(saves.__file__, languages.__file__, str(languages.CATALOG), os.path.join(REPO, 'CMakeLists.txt'), os.path.join(REPO, 'src'),
                          os.path.join(self.pcrecomp, 'runtime'),
                          *(os.path.join(self.a.sdl_frameworks, f) for f in SDL_FRAMEWORKS if self.a.sdl_frameworks),
                          *((self.a.ffmpeg,) if self.a.ffmpeg else ()))
@@ -289,7 +290,7 @@ class Install:
         if not os.path.exists(os.path.join(self.gen, 'recomp_dispatch.c')):
             self.state.pop('lift', None)
         if not os.path.exists(os.path.join(self.host, 'stl')) or any(
-                not os.path.isfile(os.path.join(self.game, f)) for f in languages.OUTPUTS):
+                not os.path.isfile(os.path.join(self.game, f)) for f in languages.OUTPUTS + saves.OUTPUTS):
             self.state.pop('host', None)
         out = []
         for k in ('data', 'analysis', 'lift', 'host'):
@@ -490,6 +491,7 @@ class Install:
 
     def compile(self):
         languages.generate(self.game)
+        saves.generate(self.game)
         config = [self.stl_src, self.pc_src, self.sdl or 'pkg-config', self.ffmpeg or '', self.cmake]
         if self.state.get('host_config') != config:
             shutil.rmtree(self.host, ignore_errors=True)
