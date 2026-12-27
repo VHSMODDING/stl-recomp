@@ -24,6 +24,7 @@
 #include "win32hle.h"
 #include "host.h"
 #include "stl.h"
+#include "language.h"
 
 #define HKLM 0x80000002u
 
@@ -214,6 +215,7 @@ static void usage(void) {
     printf("usage: stl [--run] [--game DIR] [--headless] [--windowed] [--mute] [--watchdog S] [--trace] [--verbose]\n"
            "  --run        enter the game (without it: map, bind and say what is missing)\n"
            "  --game DIR   the game folder (default: game)\n"
+           "  --language en|fr   override text language for this run\n"
            "  --headless   no window, no sound device\n"
            "  --resolution WxH|native|options   the display mode, kept for later runs (options: the game's own)\n"
            "  --windowed   in a window (F11 toggles); --free-mouse: the mouse is not held in the picture\n"
@@ -234,13 +236,17 @@ int stl_main_thread(void) { return g_main_set && pthread_equal(pthread_self(), g
 
 __attribute__((visibility("default"))) int stl_main(int argc, char **argv) {
     g_main_thread = pthread_self(), g_main_set = 1;
-    const char *game = "game", *resolution = NULL;
+    const char *game = "game", *resolution = NULL, *language = NULL;
     int run = 0;
     setvbuf(stderr, NULL, _IONBF, 0);
     for (int i = 1; i < argc; i++) {
         int n = script_arg(argc, argv, i);
         if (n) { i += n - 1; continue; }
         if (!strcmp(argv[i], "--run")) run = 1;
+        else if (!strcmp(argv[i], "--language") && i + 1 < argc) {
+            language = argv[++i];
+            if (strcmp(language, "en") && strcmp(language, "fr")) { usage(); return 1; }
+        }
         else if (!strcmp(argv[i], "--headless")) g_headless = 1;
         else if (!strcmp(argv[i], "--windowed")) g_windowed = 1;
         else if (!strcmp(argv[i], "--free-mouse")) g_free_mouse = 1;
@@ -301,6 +307,7 @@ __attribute__((visibility("default"))) int stl_main(int argc, char **argv) {
         else snprintf(user, sizeof user, "%.*s/User", slash ? (int)(slash - game_full) : 1, game_full);
         mkdir(user, 0755);
         stl_set_user_root(user);
+        stl_language_init(user, language);
         snprintf(g_mode_file, sizeof g_mode_file, "%s/resolution.txt", user);
         if (resolution) mode_write(strcmp(resolution, "options") ? resolution : NULL);
     }
@@ -317,6 +324,7 @@ __attribute__((visibility("default"))) int stl_main(int argc, char **argv) {
     }
 
     if (chdir(game_full) != 0) { fprintf(stderr, "cannot enter %s\n", game_full); return 1; }
+    stl_language_bind(g_stl_mod[0].img.base, g_stl_mod[0].img.span);
     /* The game takes its mouse non-exclusively, draws its own cursor and
      * turns the camera by DirectInput's relative axes: give it the mouse's
      * movement, past the window's edge, as Windows does. */
