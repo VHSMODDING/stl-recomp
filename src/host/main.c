@@ -305,7 +305,12 @@ static pthread_t g_main_thread;
 static int g_main_set;
 int stl_main_thread(void) { return g_main_set && pthread_equal(pthread_self(), g_main_thread); }
 
+static void allocation_failed(const char *what, uint32_t bytes) {
+    fprintf(stderr, "[memory] guest %s allocation failed (%u bytes)\n", what, bytes);
+}
+
 __attribute__((visibility("default"))) int stl_main(int argc, char **argv) {
+    hle_on_alloc_fail = allocation_failed;
     g_main_thread = pthread_self(), g_main_set = 1;
     const char *game = "game", *resolution = NULL, *language = NULL;
     int run = 0;

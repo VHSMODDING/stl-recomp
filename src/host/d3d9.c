@@ -16,6 +16,7 @@
  * (--verbose prints each call as it is made).
  */
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,12 +103,47 @@ static void out_obj(uint32_t pp, uint32_t o) { if (pp) MEM32(pp) = o; }
  * object itself (no aggregation here, and D3DX asks only for what it made). */
 static void u_QueryInterface(void) { count(); addref(A32(0)); out_obj(A32(2), A32(0)); RET(D3D_OK, 3); }
 static void u_AddRef(void) { RET(++MEM32(A32(0) + 4), 1); }
-static void u_Release(void) {
-    /* Never freed: a device can still name a released object (a render
-     * target set, then released), and nothing here runs out yet. */
-    uint32_t o = A32(0), n = MEM32(o + 4) ? --MEM32(o + 4) : 0;
-    RET(n, 1);
+/* Streams and state blocks can outlive the game's reference. Track
+ * those owners before recycling guest vertex/index storage. GPU uploads
+ * use separate storage and keep their existing backend lifetime. */
+static uint32_t release_object(uint32_t o);
+static void geometry_refs(uint32_t off, uint32_t size, const void *data, int retain) {
+    if (off == offsetof(dev_t_, indices)) {
+        if (size != 4) return;
+    } else if (off < offsetof(dev_t_, stream) ||
+               off >= offsetof(dev_t_, stream) + sizeof(((dev_t_ *)0)->stream) ||
+               (off - offsetof(dev_t_, stream)) % 12 || size % 12) return;
+    for (uint32_t i = 0; i < size; i += 12) {
+        uint32_t o;
+        memcpy(&o, (const uint8_t *)data + i, sizeof o);
+        if (retain) addref(o);
+        else if (o) release_object(o);
+    }
 }
+static uint32_t release_object(uint32_t o) {
+    if (!MEM32(o + 4)) return 0;
+    uint32_t n = --MEM32(o + 4);
+    if (n) return n;
+    uint32_t vt = MEM32(o);
+    if (vt == g_vt_vb || vt == g_vt_ib) {
+        res_t *r = OBJ(o, res_t);
+        hle_free(hle_ptr(r->mem[0]));
+        r->mem[0] = 0;
+    } else if (vt == g_vt_sb) {
+        sblock_t *b = OBJ(o, sblock_t);
+        for (uint32_t i = 0; i < b->n; i++) {
+            sbop_t op = b->ops[i];
+            geometry_refs(op.off, op.size, b->data + op.at, 0);
+        }
+        free(b->ops);
+        free(b->data);
+        b->ops = NULL;
+        b->data = NULL;
+        b->n = b->len = b->cap = b->data_cap = 0;
+    }
+    return 0;
+}
+static void u_Release(void) { RET(release_object(A32(0)), 1); }
 static void u_GetDevice(void) {          /* every record's first word */
     count();
     uint32_t dev = MEM32(MEM32(A32(0) + 8));
@@ -366,6 +402,8 @@ static void defaults(dev_t_ *d) {
         d->samp[i][5] = d->samp[i][6] = 1;                   /* MAG/MINFILTER point; MIPFILTER none */
         d->samp[i][10] = 1;                                  /* MAXANISOTROPY */
     }
+    geometry_refs(offsetof(dev_t_, stream), sizeof d->stream, d->stream, 0);
+    geometry_refs(offsetof(dev_t_, indices), 4, &d->indices, 0);
     d->vs = d->ps = d->decl = d->fvf = d->indices = 0;
     memset(d->stream, 0, sizeof d->stream), memset(d->tex, 0, sizeof d->tex);
     for (int i = 0; i < 16; i++) d->stream_freq[i] = 1;
@@ -428,8 +466,13 @@ static void d_CreateDevice(void) {
  * CreateStateBlock lists all of a type's; Capture reads each piece's value
  * from the device, Apply writes it back. */
 static void sb_put(sblock_t *b, uint32_t off, uint32_t size, const void *val) {
+    geometry_refs(off, size, val, 1);
     for (uint32_t i = 0; i < b->n; i++)
-        if (b->ops[i].off == off && b->ops[i].size == size) { memcpy(b->data + b->ops[i].at, val, size); return; }
+        if (b->ops[i].off == off && b->ops[i].size == size) {
+            geometry_refs(off, size, b->data + b->ops[i].at, 0);
+            memcpy(b->data + b->ops[i].at, val, size);
+            return;
+        }
     if (b->n == b->cap) { b->cap = b->cap ? 2 * b->cap : 64; b->ops = realloc(b->ops, b->cap * sizeof *b->ops); }
     if (b->len + size > b->data_cap) {
         while (b->len + size > b->data_cap) b->data_cap = b->data_cap ? 2 * b->data_cap : 4096;
@@ -445,6 +488,9 @@ static void set(dev_t_ *d, void *field, const void *val, uint32_t size) {
     /* Effects often repeat the same constants for each mesh. Recording
      * above still needs every write, including the ones matching live state. */
     if (!memcmp(field, val, size)) return;
+    uint32_t off = (uint32_t)((uint8_t *)field - (uint8_t *)d);
+    geometry_refs(off, size, val, 1);
+    geometry_refs(off, size, field, 0);
     memmove(field, val, size);
     uint8_t *p = (uint8_t *)field;                         /* the shader constants: which changed, for the backend */
     if (p + size > (uint8_t *)d->vsc && p < (uint8_t *)(d->psb + 16)) {
@@ -811,7 +857,12 @@ static void sb_Capture(void) {
     count();
     sblock_t *b = OBJ(A32(0), sblock_t);
     uint8_t *d = (uint8_t *)OBJ(b->device, dev_t_);
-    for (uint32_t i = 0; i < b->n; i++) memcpy(b->data + b->ops[i].at, d + b->ops[i].off, b->ops[i].size);
+    for (uint32_t i = 0; i < b->n; i++) {
+        sbop_t op = b->ops[i];
+        geometry_refs(op.off, op.size, d + op.off, 1);
+        geometry_refs(op.off, op.size, b->data + op.at, 0);
+        memcpy(b->data + op.at, d + op.off, op.size);
+    }
     RET(D3D_OK, 1);
 }
 static void sb_Apply(void) {
