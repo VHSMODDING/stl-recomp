@@ -2,8 +2,8 @@
 
 A static recompilation of Mad Doc Software's **Star Trek: Legacy** (Bethesda,
 2006), version 1.2, from its shipping Win32 binaries to native C, targeting
-**macOS** with a Metal renderer and **Linux** (the Steam Deck among them)
-with a Vulkan one. Built on the
+**macOS** with a Metal renderer and **Linux** (including Steam Deck)
+and **Windows x64** with Vulkan. Built on the
 [pcrecomp](https://github.com/sp00nznet/pcrecomp) toolchain and its
 `runtime/win32hle`, the same way as
 [tpw-recomp](https://github.com/cpressland/tpw-recomp).
@@ -100,6 +100,40 @@ Guest C++ exceptions are caught by the guest's own catch blocks: msvcr71's
 every function with a catch gets a landing pad (`tools/lift/eh32.py`),
 including the ones msvcp71 opens through `__EH_prolog`.
 
+### Windows x64
+
+The experimental Windows host uses MinGW-w64 and Vulkan 1.3. Install a GPU
+driver with Vulkan support. The Windows build shares the game menus, English
+and French resources, saves, input mapping, fullscreen and graphics profiles.
+Quality and Ultra use the display's native resolution on Windows. The Vulkan
+presenter follows the refresh rate of the monitor, so a selected frame cap
+is an upper target. The optional POSIX sampling profiler is disabled.
+
+For a native build, use a short writable checkout path, the pinned pcrecomp
+checkout next to it, 64-bit Python 3.12 from python.org and MSYS2. In the
+**MSYS2 UCRT64** terminal install the tools and runtime dependencies:
+
+```sh
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,sdl2-compat,sdl2-ttf,vulkan-headers,shaderc,ffmpeg}
+```
+
+In **PowerShell** from the repository root, adjust the two input paths:
+
+```powershell
+$env:Path = "C:\msys64\ucrt64\bin;$env:Path"
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -I tools\install\install.py --dest work\local --iso "D:\Legacy.iso" --patch "D:\patch12.exe" --jobs 2
+.\Play.cmd
+```
+
+After the first build, double-click `Play.cmd`. Set `STL_UCRT64` for a
+nonstandard MSYS2 location or `STL_HOME` for a custom installation folder.
+The launcher also supports a standalone folder containing `stl.exe`, its
+runtime DLLs and a `game` directory. Keep the 64-bit executable outside
+the original 32-bit game directory. Profiles live in the adjacent `User`
+folder. The optional local ship pack uses the same profile.
+
 ### Local build on Apple Silicon with macOS 15
 
 With the pinned pcrecomp checkout beside this repository, run from the
@@ -141,6 +175,88 @@ campaign objectives and tutorial text. Voices and movies retain their original
 audio. After editing the catalog, run
 `python3 tools/install/languages.py DIR/game` to refresh the files.
 
+### Optional Picard skirmishes on macOS and Windows
+
+After the local build, put the five original GLBs in `~/Downloads/Ships`. The converter
+expects the original file suffixes `excelsior_ii.glb`, `duderstadt_class.glb`,
+`constitution_class_iii.glb`, `odessey_class__enterprise_f.glb` (original spelling)
+by LoganRolphh and `uss_zheng_he.glb` by morenostefanuto. Two optional models
+add the science cruiser USS Voyager-A (`lamarr_class__voyager_a.glb`) and
+support cruiser USS Cerritos (`uss_cerritos_-_season_2.glb`). Models are not distributed.
+The date 2401 selects the roster. Costs and subsystem ratings are gameplay tuning.
+
+```sh
+python3 -m venv work/ships-env
+work/ships-env/bin/python -m pip install numpy pillow meshoptimizer==0.2.30a0
+work/ships-env/bin/python tools/ships/picard.py "$HOME/Downloads/Ships"
+```
+
+On Windows use `py -3.12 -m venv work/ships-env` and
+`work\ships-env\Scripts\python.exe` for the two Python commands.
+Use your actual GLB directory. Open `Play.command` or `Play.cmd`. Choose **Skirmish → Federation** and
+**All Eras** or **Picard 2401**, then use the arrows in fleet construction.
+Tap left or right on the D-pad to step through ships. Hold a direction
+to repeat after a short delay. The fleet screen uses the game’s original cursor.
+The late era includes the original TNG ships. The local pack uses a copy of
+the game data in `work/picard/game` and keeps the normal `work/local/User`
+profile. Campaign and multiplayer keep the original fleet selection.
+Use `STL_STOCK=1 ./Play.command` for the unmodified installation.
+Rebuild the pack after updating the local game or translations.
+
+In local skirmishes the AI gives more weight to nearby ships with exposed
+hulls and to targets already under allied fire. Computer captains put more
+weight on the chance of hitting when deciding whether to fire torpedoes.
+Formation spacing increases from 300 to 330 game units. Selecting campaign
+or multiplayer restores the settings loaded at startup, including local
+overrides. Set `STL_STOCK_TACTICS=1` before launch to keep those settings
+in skirmishes too. The added ships still use their own collision avoidance
+parameters, with longer lookahead and wider clearance for larger hulls.
+
+The local pack also upgrades space scenery in every mode that uses those
+textures. It generates an additional mip level for planet surfaces, cloud
+layers, nebulae and star sprites, up to 2048 pixels per cube face. The
+new level combines resampling with seeded terrain and gas detail and
+additional faint stars. The original compressed levels remain intact for
+distant views. Skyboxes without mipmaps get a full chain. These assets
+are generated from the installed game and are never downloaded.
+To keep the ships with the original scenery, append `--stock-space` to
+the conversion command. Rebuilding always starts from `work/local/game`.
+
+The pack also builds `ui/stl_hd.bin` for Metal and Vulkan. It adds one
+higher resolution level for bitmap fonts, buttons, ship icons and combat
+overlays. The host checks the original compressed texture before binding
+a matching HD level. The game retains the original font metrics, sprite
+rectangles and hit areas. The original interface is used when the pack is
+missing or `STL_STOCK_UI=1` is set before launching. Rebuild only this file
+with `work/ships-env/bin/python tools/ships/interface.py work/picard/game`.
+The same tool can target an installed `work/local/game` without any ship
+models. It needs Pillow and NumPy.
+
+The converter simplifies dense Cerritos panels with UV and normal weighting.
+Vertices shared across separate panels stay fixed to preserve their seams.
+The other ships retain their original triangles up close. All seven have
+two more hull meshes for Legacy's distance selector. Each tier shares the
+same materials, textures and weapon attachments. Diffuse maps are limited to
+2048×2048 on the Inquiry, Lamarr and California classes and 4096×4096 elsewhere.
+Fleet icons are 256×256 with mipmaps. Emissive maps are capped at 2048×2048.
+The converter compresses bright emission while preserving colour ratios
+and bakes a small halo around bright strips on opaque surfaces. It maps
+roughness to one specular intensity and exponent per Mad3D material.
+The converter marks emissive and double-sided BC3 materials using unused
+alpha endpoints on constant blocks. Metal and Vulkan draw both sides
+where specified and gently vary blue and red emissive highlights over
+six seconds. Local weapon variants use native point
+lights with distinct colours and falloff for beams, pulses and torpedoes.
+The seven ships use private particle systems for beam hits, torpedo
+impacts, shield collapse and destruction. Blue flashes identify shield
+hits. Warm sparks mark exposed hull. A core flash, expanding ring and
+secondary fire mark a destroyed ship. These variants reuse installed
+sprites and reduce continuous spark counts. The stock ordnance files
+and gameplay values stay unchanged.
+Run `work/ships-env/bin/python tools/ships/test_picard.py` after rebuilding
+to check the particle references, weapon values and generated models.
+The same files drive the fleet preview and combat on both renderers.
+
 ### Campaign saves
 
 During a campaign mission, open the pause menu and choose **Save**.
@@ -160,7 +276,7 @@ lists and changes them. Around the game, the window has these:
 
 | | |
 |---|---|
-| F11, or Alt+Enter | full screen or a window (the game opens full screen; `--windowed` for a window) |
+| F11, or Alt+Enter | full screen or a window (the game remembers this choice, with `--windowed` and `--fullscreen` overrides) |
 | F12 | the scaling, through sharp, smooth, crt, nearest and integer in turn |
 | Ctrl+Cmd | lets go of the mouse; a click in the picture takes it back |
 | the window's close button | quits, as the game's own Exit does |
@@ -171,24 +287,116 @@ or the power wheel (E) goes on past the window's edge, as on Windows; the
 game draws its own cursor. `--free-mouse` turns that off: the pointer
 leaves the picture freely, and the camera stops turning at the edge.
 
-A game controller (an Xbox pad, a PlayStation pad, a Steam Deck's
-controls: anything SDL knows as one) is the game's, as an Xbox 360 pad is
-on Windows: the game's own controller support does the rest, the menus
-included (Options, Game/Controls has its settings). The game looks for one
-as it starts, so plug it in first. `--no-pad` leaves controllers alone.
+### Customize controls
 
-The game draws at most 60 frames a second, each held to the display's
-refresh (2 refreshes on a 120 Hz display), and waits rather than spins
-in between: on Windows its monitor's refresh held it, and uncapped it drew
-nearly 500 a second for the same picture. `HLE_MAX_FPS=N` sets another cap
-(0: the display's own refresh, 120 a second on a 120 Hz one).
+Open **Options → Game/Controls → Customize controls**. Choose Keyboard / Mouse
+or Controller and use the arrows to change pages. Select a row and press
+the desired key, mouse button, controller button or trigger. Esc cancels
+capture. Assigning an input already used by another action swaps the two.
+Defaults resets the current device. Save writes both sets to `controls.txt`
+in the active user folder. Back discards unsaved edits. The bindings apply
+during gameplay and menu navigation keeps its original controls.
 
-`--resolution WxH` picks the display mode (any size from 640x480, widescreen
-and ultrawide included), `native` the Mac's own (its desktop size), and
-`options` leaves it to the game's Video options. It is kept for later runs
-in `User/resolution.txt`, and so is a mode chosen in the game's Video
-options, whose list is the game's own nine (800x600 to 1920x1200). The app
-starts the game at `native` the first time.
+### Controllers
+
+Connect a USB data cable or pair the controller in macOS Bluetooth settings.
+The first controller recognized by SDL drives a single Xbox 360 slot.
+You can connect or replace the controller while playing. Disconnecting it
+releases held inputs. Use `--no-pad` for keyboard and mouse only.
+
+During direct flight, hold **B** and push the left stick up to accelerate
+or down to slow down. Release B to steer again. **A** selects a target.
+Hold **RT** for phasers and press **LT** for a torpedo. The two triggers
+work independently. Remapping these controls changes the corresponding
+buttons and triggers. On macOS, launching Play.command from Terminal or
+Finder keeps diagnostics in `work/local/last-run.log` and the preceding
+session in `work/local/previous-run.log` when stderr is a terminal.
+
+Xbox Series, DualShock 4 and DualSense use the standard SDL layout.
+The game retains Xbox prompts. On PlayStation controllers Cross, Circle,
+Square and Triangle correspond to A, B, X and Y. DualShock 3 support depends
+on the device and OS. For GameCube use a compatible USB adapter. Some
+controllers lack buttons used by Legacy, including stick clicks.
+
+For an unmapped joystick the log prints its SDL GUID. Place SDL2 mappings
+in `gamecontrollerdb.txt` inside the active user folder and restart.
+The local launcher uses `work/local/User` by default. Run `sh tools/test/pad.sh`
+after a local macOS build to test hotplug with virtual devices.
+
+The default target is 60 frames per second. `HLE_MAX_FPS=N` sets another
+cap. A value of 0 leaves pacing to the display.
+
+### Metal on macOS
+
+The game presents directly to the SDL window's Metal layer when available.
+The final scaling pass stays on the GPU. F11 toggles fullscreen and F12
+cycles the scaling modes. The older SDL path remains available with
+`STL_METAL_LEGACY=1 ./Play.command` and is used for window capture hooks.
+
+Up to three workers translate and compile the common shader variants.
+Compiled pipelines are cached per GPU under `~/Library/Caches/stl-recomp`.
+Metal validates each entry against the requested pipeline and the renderer
+compiles missing entries on demand. Set `STL_NO_ARCHIVE=1` to skip disk
+caching or `STL_SERIAL_SHADERS=1` to compile on first use. Opening a local
+Picard skirmish on macOS or Windows starts an SDL worker that reads the
+generated fleet-files.txt list into the OS file cache, models first, up to
+384 MiB. The game still parses the meshes and uploads textures on its own
+thread.
+
+With preloading enabled, a separate SDL worker indexes the HD interface
+at startup and reads up to 26 MiB of font and HUD textures into the
+existing cache. Icons and menu backgrounds load on demand. The renderer
+can request any entry during preloading. Both paths use the same cache,
+and a failed worker launch falls back to on-demand loading.
+`STL_NO_PREFETCH=1` disables both fleet and interface background reads.
+
+### Retina and HD
+
+Open **Options → Video → Graphics** to select windowed or full screen,
+a rendering preset and a frame cap (30, 60, 90, 120 or unlimited).
+Apply updates the display mode, texture filtering and frame cap immediately.
+Anti-aliasing smooths diagonal edges during direct Metal presentation or
+on the CPU after Vulkan readback. It is enabled by default, as is fleet
+preloading. The preload switch applies to the next skirmish.
+Restart after changing resolution or LOD distance. Standard uses the
+original distance table. Extended multiplies each threshold by 1.5.
+The menu stores these
+choices in `User/graphics.txt` and `User/resolution.txt`. The original Video
+menu still controls game detail, shadows and manual resolution selection.
+An explicit resolution appears as Custom. `HLE_MAX_FPS` overrides the cap.
+
+| Preset | Rendering size limit | Minimum anisotropic filtering |
+|---|---|---|
+| Performance | 1920×1080 | 2× |
+| Balanced | 2560×1440 | 4× |
+| Quality | Retina | 8× |
+| Ultra | Retina | 16× |
+
+On macOS, `./Play.command` defaults to Retina when the profile has no
+saved mode. Use `./Play.command --fullscreen` to start in full screen.
+F11 switches between the two layouts. Automatic modes fit the starting
+window to the visible desktop. The direct Metal presenter keeps the HUD
+and pointer below the camera housing in full screen. The generated combat
+HUD uses a 2% inset on each edge. The original XML stays intact.
+
+| Argument to `./Play.command` | Rendering resolution |
+|---|---|
+| `--resolution retina` | Usable backing pixels of the launch display, up to 7680×4320 |
+| `--resolution performance` | Same aspect ratio, up to 1920×1080 |
+| `--resolution hd` | Same aspect ratio, up to 2560×1440 for lighter GPU load |
+| `--resolution native` | Logical desktop size in points |
+| `--resolution 1920x1200` | An explicit width and height from 640×480 to 7680×4320 |
+| `--resolution options` | The game's own video settings |
+
+The host remembers the choice in `User/resolution.txt`. Picking a resolution
+in the original Video menu replaces the automatic setting. Run with
+`--resolution retina` to restore it. Automatic modes are calculated at
+launch. Restart on the target display after switching monitors.
+
+The sharp Metal scaling mode adds local contrast to bitmap labels and
+hull details. Smooth mode (F12) skips this pass. Linear mipmapped textures
+use the selected filtering minimum. Set `STL_NO_DETAIL=1` to disable
+both enhancements. Original font atlases and menu artwork are unchanged.
 
 **Star Trek Legacy.app** does all of it: `app/build-app.sh` makes
 `build-app/Star Trek Legacy.app`, which downloads the two files (or takes
@@ -224,7 +432,36 @@ right`, 0 or 1; `lx ly rx ry lt rt`, -1 to 1).
 beside the game folder; the smoke test uses an empty one, since with a
 save the same clicks continue the campaign rather than start it.
 
-For "it's slow here": `STL_VULKAN_STATS=1` (Linux) writes, every 5
+For performance checks, `STL_FRAME_STATS=1 ./Play.command` reports the
+frame rate, longest frame and number of frames over 25 ms once a second.
+Metal reports GPU time, submission time, waits and pacing every 120 frames.
+GPU execution overlaps CPU work. Headless runs omit window presentation
+and the display refresh cap.
+
+On Apple Silicon, the experimental ship avoidance filter tests two positions
+at a time using NEON. The original loop resumes at the first possible
+contact and handles all steering decisions. Enable the filter with
+`STL_SIMD_AVOIDANCE=1`. It defaults to off because the fleet smoke test
+did not exercise this branch. With `STL_FRAME_STATS=1`, look for
+`[avoidance]` messages to confirm use in other scenarios.
+
+To check the distance filter against a scalar reference, run
+
+```sh
+mkdir -p work
+cc -O2 tools/test/avoidance.c src/host/avoidance.c -o work/test_avoidance
+work/test_avoidance
+```
+
+Run `tools/test/metal.sh` for a 76-second windowed skirmish with a disposable
+profile. Leave the game window in front and avoid input during the run.
+For a comparison, repeat with `STL_METAL_LEGACY=1 tools/test/metal.sh`.
+Use `tools/test/metal.sh --fleet` for an uncapped, headless run with four
+purchase attempts and a higher budget. Compare results within the same mode.
+Opposing fleets can vary between runs. Keep CPU sampling off for timing
+comparisons because resolving the samples can introduce pauses.
+
+`STL_VULKAN_STATS=1` (Linux) writes, every 5
 seconds, the frame rate and where a frame's time went: the game's own code,
 the renderer, waiting for the GPU, and held to the display (with the draws,
 uploads and new shaders and pipelines a frame). `STL_PROFILE=N` (10 with no

@@ -78,7 +78,10 @@ PATCH_MSI = 'Star Trek Legacy Patch v1.2.msi'
 SKIP = ('DirectX/',)
 # Bumped when the disc's steps change what they make.
 DATA_VERSION = 1
-if sys.platform == 'darwin':
+PROGRAM = 'stl.exe' if os.name == 'nt' else 'stl'
+if os.name == 'nt':
+    DEFAULT_DEST = os.path.join(os.environ.get('LOCALAPPDATA', os.path.expanduser('~')), 'Star Trek Legacy')
+elif sys.platform == 'darwin':
     DEFAULT_DEST = os.path.expanduser('~/Library/Application Support/Star Trek Legacy')
 else:                         # Linux: as tpw-recomp's
     DEFAULT_DEST = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'),
@@ -207,6 +210,12 @@ def install_files(db, cabinets, out, skip=SKIP, progress=None):
 def memory_bytes():
     """The machine's memory, or 0 if it cannot be told."""
     try:
+        if os.name == 'nt':
+            import ctypes
+            kb = ctypes.c_ulonglong()
+            if ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(kb)):
+                return kb.value * 1024
+            return 0
         if sys.platform == 'darwin':
             return int(subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True).stdout)
         with open('/proc/meminfo') as f:
@@ -289,7 +298,7 @@ class Install:
             self.state.pop('data', None)
         if not os.path.exists(os.path.join(self.gen, 'recomp_dispatch.c')):
             self.state.pop('lift', None)
-        if not os.path.exists(os.path.join(self.host, 'stl')) or any(
+        if not os.path.exists(os.path.join(self.host, PROGRAM)) or any(
                 not os.path.isfile(os.path.join(self.game, f)) for f in languages.OUTPUTS + saves.OUTPUTS):
             self.state.pop('host', None)
         out = []
@@ -304,10 +313,10 @@ class Install:
         """CMake and Ninja: this Python's own packages first (an app's), then the PATH."""
         try:
             import cmake
-            cm = os.path.join(cmake.CMAKE_BIN_DIR, 'cmake')
+            cm = os.path.join(cmake.CMAKE_BIN_DIR, 'cmake.exe' if os.name == 'nt' else 'cmake')
         except ImportError:
             cm = shutil.which('cmake')
-        nj = os.path.join(os.path.dirname(sys.executable), 'ninja')
+        nj = os.path.join(os.path.dirname(sys.executable), 'ninja.exe' if os.name == 'nt' else 'ninja')
         if not os.access(nj, os.X_OK):
             nj = shutil.which('ninja')
         return cm, nj
@@ -325,6 +334,9 @@ class Install:
             for f in SDL_FRAMEWORKS:
                 if not os.path.isdir(os.path.join(self.a.sdl_frameworks, f)):
                     raise Failed(f'no {f} in {self.a.sdl_frameworks}')
+        elif os.name == 'nt':
+            if not shutil.which('gcc'):
+                raise Failed('Windows requires the MSYS2 UCRT64 toolchain (see README)')
         elif subprocess.run(['pkg-config', '--exists', 'sdl2', 'SDL2_ttf']).returncode:
             raise Failed('pkg-config cannot find sdl2 and SDL2_ttf (README: prerequisites)')
         if self.a.ffmpeg and not os.path.isfile(os.path.join(self.a.ffmpeg, 'lib', 'libavcodec.a')):
@@ -496,9 +508,14 @@ class Install:
         if self.state.get('host_config') != config:
             shutil.rmtree(self.host, ignore_errors=True)
         if not os.path.exists(os.path.join(self.host, 'build.ninja')):
+            extra = []
+            if os.name == 'nt':
+                compiler = shutil.which('gcc')
+                prefix = os.path.dirname(os.path.dirname(compiler))
+                extra = [f'-DCMAKE_C_COMPILER={compiler}', f'-DCMAKE_PREFIX_PATH={prefix}', '-DCMAKE_BUILD_TYPE=Release']
             self.run(self.cmake, '-S', self.stl_src, '-B', self.host, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=RelWithDebInfo',
                      f'-DCMAKE_MAKE_PROGRAM={self.ninja}', f'-DPCRECOMP={self.pc_src}', f'-DGEN_DIR={self.gen}',
-                     f'-DSTL_SDL_FRAMEWORKS={self.sdl or ""}', f'-DSTL_FFMPEG={self.ffmpeg or ""}')
+                     f'-DSTL_SDL_FRAMEWORKS={self.sdl or ""}', f'-DSTL_FFMPEG={self.ffmpeg or ""}', *extra)
             self.state['host_config'] = config
             self.save_state()
         say('compiling (a few minutes the first time; after a fix, what changed)...')
@@ -540,7 +557,7 @@ class Install:
             say(f'    {title.lower()}: {time.time() - t:.0f} s')
         say('@done')
         say('done. Play from a terminal:')
-        say(f'  "{os.path.join(self.host, "stl")}" --game "{self.game}" --run --windowed')
+        say(f'  "{os.path.join(self.host, PROGRAM)}" --game "{self.game}" --run')
 
 
 def export(out, pcrecomp):

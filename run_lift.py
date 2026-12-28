@@ -85,8 +85,29 @@ HOT_FUNCTIONS = {'d3dx9': {0x01107087}}
 
 # Remaster patches: C emitted after one instruction, by module (va -> C).
 # Legacy 1.2's common UI event dispatcher has just loaded the command atom.
-# Consume only the two extra XML actions, preserving the normal ret 4 ABI.
+# Consume only the additional XML actions, preserving the normal ret 4 ABI.
 PATCHES = {'legacy': {
+    # EllipsoidalForceAvoidance, Legacy 1.2. At loop entry edx/edi are
+    # the final valid indices of two XYZ tracks. Keep the final iteration
+    # and every possible contact in the guest, including its callbacks.
+    0x00449933: ('{ extern uint32_t stl_avoidance_prefix(const float *, const float *, '
+                 'uint32_t, uint32_t, uint32_t, float); '
+                 'if ((int32_t)edx >= 0 && (int32_t)edi >= 0 && MEM32(esp + 0x20) > 1) { '
+                 'esi = stl_avoidance_prefix((const float *)ADDR(MEM32(ebx + 0x48)), '
+                 '(const float *)ADDR(MEM32(ebx + 0x28)), edx, edi, MEM32(esp + 0x20), '
+                 '*(float *)ADDR(esp + 0xC8)); MEM32(esp + 0x1C) = esi; } }'),
+    # Legacy 1.2 compares the active era with ship dates in two separate
+    # loops (fleet construction and auto-fill). The optional 2401 ships
+    # belong to late and unrestricted local skirmishes only.
+    0x00532268: ('{ extern int stl_skirmish; '
+                 'if (eax == 2401 && MEM32(esi + 0x2B8) == 2420) { '
+                 'if (!stl_skirmish) goto L_005322AA; eax = 2400; } }'),
+    0x004784EB: ('{ extern int stl_skirmish; '
+                 'if (MEM32(eax + 0x2B4) == 2401 && MEM32(eax + 0x2B8) == 2420) { '
+                 'if (!stl_skirmish) goto L_0047853D; if (ecx == 2400) ecx = 2401; } }'),
+    # Resolve the controls screen placeholders at draw time (button and pure text).
+    0x004EFFEF: "{ extern uint32_t stl_binding_label(uint32_t); edi = stl_binding_label(edi); }",
+    0x005052ED: "{ extern uint32_t stl_binding_label(uint32_t); edi = stl_binding_label(edi); }",
     0x004F1FF4: ('{ extern int stl_language_action(uint32_t); '
                  'if (stl_language_action(edx)) { SET_LO8(eax, 1); esp += 8; RECOMP_REGS_OUT(); return; } }'),
 }}

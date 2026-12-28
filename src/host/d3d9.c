@@ -21,9 +21,14 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <pthread.h>
+#include <SDL2/SDL_thread.h>
+#include <SDL2/SDL_timer.h>
+#include <time.h>
+#include <math.h>
 
 #include "win32hle.h"
 #include "stl.h"
+#include "language.h"
 #include "d3d9_int.h"
 
 #define D3D_OK                 0u
@@ -142,6 +147,8 @@ uint32_t pitch_of(uint32_t f, uint32_t w) {
     return b ? ((w + 3) / 4) * (uint32_t)b : (w * (uint32_t)bits_per_pixel(f) + 7) / 8;
 }
 uint32_t rows_of(uint32_t f, uint32_t h) { return block_bytes(f) ? (h + 3) / 4 : h; }
+#include "ui_detail.inc"
+
 static uint32_t full_levels(uint32_t w, uint32_t h, uint32_t d) {
     uint32_t m = w > h ? w : h, n = 1;
     if (d > m) m = d;
@@ -435,6 +442,9 @@ static void sb_put(sblock_t *b, uint32_t off, uint32_t size, const void *val) {
 /* A setter's write: recorded while a block is being recorded, else made. */
 static void set(dev_t_ *d, void *field, const void *val, uint32_t size) {
     if (d->rec) { sb_put((sblock_t *)d->rec, (uint32_t)((uint8_t *)field - (uint8_t *)d), size, val); return; }
+    /* Effects often repeat the same constants for each mesh. Recording
+     * above still needs every write, including the ones matching live state. */
+    if (!memcmp(field, val, size)) return;
     memmove(field, val, size);
     uint8_t *p = (uint8_t *)field;                         /* the shader constants: which changed, for the backend */
     if (p + size > (uint8_t *)d->vsc && p < (uint8_t *)(d->psb + 16)) {
@@ -445,7 +455,9 @@ static void set(dev_t_ *d, void *field, const void *val, uint32_t size) {
             if (p + size > (uint8_t *)a[k].at && p < (uint8_t *)a[k].at + a[k].n) d->cver[k] = ++seq;
     }
 }
-static void set32(dev_t_ *d, uint32_t *field, uint32_t v) { set(d, field, &v, 4); }
+static void set32(dev_t_ *d, uint32_t *field, uint32_t v) {
+    if (d->rec || *field != v) set(d, field, &v, 4);
+}
 
 /* ---- IDirect3DDevice9 --------------------------------------------------------- */
 #define DEV(o) OBJ(o, dev_t_)
@@ -509,11 +521,70 @@ static void shots(dev_t_ *d) {
     snprintf(path, sizeof path, "%s/frame_%06llu.bmp", dir, (unsigned long long)g_frames);
     if (gpu_shot(d, path) == 0) fprintf(stderr, "[d3d9] shot %s\n", path);
 }
+/* Optional wall-clock measurements include presentation and game simulation.
+ * Skip the first frame and keep the normal render path free of timer calls. */
+static void frame_stats(void) {
+    static int enabled = -1;
+    static uint64_t start, last, peak;
+    static unsigned count, slow;
+    if (enabled < 0) enabled = getenv("STL_FRAME_STATS") != NULL;
+    if (!enabled) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000 + (uint64_t)ts.tv_nsec;
+    if (!last) { start = last = now; return; }
+    uint64_t elapsed = now - last;
+    last = now;
+    if (elapsed > peak) peak = elapsed;
+    if (elapsed > 25000000) slow++;
+    count++;
+    if (now - start >= 1000000000) {
+        fprintf(stderr, "[frame] %.1f fps, longest %.1f ms, %u over 25 ms\n",
+                count * 1e9 / (double)(now - start), (double)peak / 1e6, slow);
+        start = now;
+        peak = count = slow = 0;
+    }
+}
+
+/* Local BC3 textures carry flags in unused alpha endpoints. B combines
+ * emissive and double-sided materials, G and D select just one. */
+static float emission;
+float ship_material(const dev_t_ *d, uint32_t *cull) {
+    if (!d->tex[0]) return 0;
+    const res_t *r = RES(d->tex[0]);
+    if (r->format != FMT_DXT5 || r->width < 8 || r->height < 8 || !r->mem[0]) return 0;
+    const uint8_t *blocks = hle_ptr(r->mem[0]);
+    if (blocks[1] != 'S' || blocks[17] != 'T' || blocks[33] != 'L') return 0;
+    for (int i = 0; i < 4; ++i)
+        if (memcmp(blocks+16*i+2, "\0\0\0\0\0", 6)) return 0;
+    char tag = blocks[49];
+    if (tag == 'B' || tag == 'D') {
+        static int logged;
+        if (!logged && getenv("STL_FRAME_STATS")) {
+            fprintf(stderr, "[ships] double-sided material active (cull %u)\n", *cull);
+            logged = 1;
+        }
+        *cull = 1;
+    }
+    if (!d->ps || !emission || (tag != 'G' && tag != 'B')) return 0;
+    static int reported;
+    if (!reported && getenv("STL_FRAME_STATS")) {
+        fprintf(stderr, "[lighting] nacelle material %ux%u active\n", r->width, r->height);
+        reported = 1;
+    }
+    return emission;
+}
+
+static dev_t_ *after_copy;
 static void v_Present(void) {
+    after_copy = NULL;
     count();
     dev_t_ *d = DEV(A32(0));
     if (!g_frames) fprintf(stderr, "[d3d9] the first Present is on the %s thread\n", stl_main_thread() ? "main" : "a second");
+    frame_stats();
     ++g_frames;
+    /* One smooth cycle every six seconds, independent of presentation rate. */
+    emission = .16f + .08f * sinf((hle_ticks_ms() % 6000) * (6.2831853f / 6000.f));
     shots(d);
     gpu_present(d);
     if (!stl_headless) stl_pump();                      /* the window's events: here, on the main thread */
@@ -810,9 +881,36 @@ static void v_DrawIndexedPrimitive(void) {   /* (type, base vertex, min index, v
     gpu_draw(DEV(A32(0)), A32(1), A32(6), A32(5), 1, (int32_t)A32(2), A32(3), A32(4), 0, 0, 0, 0);
     RET(D3D_OK, 7);
 }
+/* Legacy draws its A4R4G4B4 cursor as the last triangle fan after
+ * copying the backbuffer. Fleet loading recreates its texture without
+ * populating level zero. Keep the original menu pixels across that reset,
+ * letting the game handle the sprite, hotspot, size and all positioning. */
+static void preserve_cursor(res_t *tex) {
+    static uint16_t pixels[64*64];
+    static uint32_t size;
+    if (tex->format != 26 || tex->width != tex->height ||
+        (tex->width != 64 && tex->width != 32)) return;
+    if (!stl_fleet_cursor()) {
+        if (tex->mem[0] && (tex->dirty[0] & 1)) {
+            size = tex->width;
+            memcpy(pixels, hle_ptr(tex->mem[0]), size*size*2);
+        }
+    } else if (size == tex->width && !tex->mem[0]) {
+        uint32_t mem = level_mem(tex, 0, 0, NULL, NULL);
+        if (!mem) return;
+        memcpy(hle_ptr(mem), pixels, size*size*2);
+        tex->dirty[0] |= 1;
+        if (getenv("STL_INPUT_TRACE")) fprintf(stderr, "[fleet] restored original %u px cursor texture\n", size);
+    }
+}
+
 static void v_DrawPrimitiveUP(void) {   /* (type, primitives, data, stride) */
     count();
-    gpu_draw(DEV(A32(0)), A32(1), A32(2), 0, 0, 0, 0, 0, A32(3), A32(4), 0, 0);
+    dev_t_ *d = DEV(A32(0));
+    if (after_copy == d && A32(1) == 6 && A32(2) == 2 && A32(4) == 28 && d->tex[0])
+        preserve_cursor(RES(d->tex[0]));
+    after_copy = NULL;
+    gpu_draw(d, A32(1), A32(2), 0, 0, 0, 0, 0, A32(3), A32(4), 0, 0);
     RET(D3D_OK, 5);
 }
 static void v_DrawIndexedPrimitiveUP(void) {   /* (type, min index, vertices, primitives, indices, format, data, stride) */
@@ -866,6 +964,7 @@ static void v_UpdateSurface(void) {
 }
 static void v_StretchRect(void) {   /* (src, src rect, dst, dst rect, filter) */
     count();
+    after_copy = DEV(A32(0));
     gpu_stretch_rect(DEV(A32(0)), A32(1), A32(2), A32(3), A32(4), A32(5));
     RET(D3D_OK, 6);
 }
@@ -912,14 +1011,22 @@ static void v_CreateVertexShader(void) {   /* (function, &shader) */
     count();
     uint32_t len = token_len(A32(1));
     dump("vs", A32(1), len);
-    out_obj(A32(2), new_blob(g_vt_vs, A32(0), A32(1), len));
+    uint32_t obj = new_blob(g_vt_vs, A32(0), A32(1), len);
+#ifdef __APPLE__
+    gpu_prepare_shader(obj);
+#endif
+    out_obj(A32(2), obj);
     RET(D3D_OK, 3);
 }
 static void v_CreatePixelShader(void) {
     count();
     uint32_t len = token_len(A32(1));
     dump("ps", A32(1), len);
-    out_obj(A32(2), new_blob(g_vt_ps, A32(0), A32(1), len));
+    uint32_t obj = new_blob(g_vt_ps, A32(0), A32(1), len);
+#ifdef __APPLE__
+    gpu_prepare_shader(obj);
+#endif
+    out_obj(A32(2), obj);
     RET(D3D_OK, 3);
 }
 static void v_CreateVertexDeclaration(void) {   /* (elements, &decl): 8-byte elements to D3DDECL_END */

@@ -1,5 +1,5 @@
 /*
- * d3d9_vulkan.c - Direct3D 9 on Vulkan (Linux): the GPU side of d3d9.c, made
+ * d3d9_vulkan.c - Direct3D 9 on Vulkan (Linux and Windows): the GPU side of d3d9.c, made
  * as d3d9_metal.m is on a Mac, part for part.
  *
  * d3d9.c keeps the device's state as D3D9 has it; at each draw this turns
@@ -27,14 +27,14 @@
  * Shaders are dxso.c's GLSL, compiled to SPIR-V as they come by shaderc
  * (libshaderc_shared.so.1), once each (a ps_1_x once for each kind of
  * texture it is used with). Draws with no vertex or pixel shader (fixed
- * function) are counted and skipped, as on the Mac.
+ * function) are counted and skipped.
  *
  * With a window, each Present ends its frame with a copy of the back buffer
  * into a buffer of its frame's, and the window shows the newest one the GPU
  * has finished (win32hle's presenter, as a GDI game's): no swapchain, and
  * the CPU does not wait for the GPU in a frame.
  *
- * Vulkan 1.3, the loader opened at run time (libvulkan.so.1). Without it,
+ * Vulkan 1.3, the loader opened at run time (libvulkan.so.1 or vulkan-1.dll). Without it,
  * or a GPU, or shaderc, the device draws nothing and the game runs on.
  * STL_VULKAN_DEBUG=1 turns on the validation layer, if installed;
  * STL_VULKAN_ANY=1 lets a software Vulkan (llvmpipe) draw;
@@ -48,6 +48,8 @@
 
 #include "win32hle.h"
 #include "stl.h"
+#include "graphics.h"
+#include "edge_aa.h"
 #include "d3d9_int.h"
 
 #if defined(__has_include)
@@ -143,9 +145,12 @@ typedef struct {
     VkFormat vf;
     int convert, depth, stencil, block, rt;
     uint32_t w, h, d, levels, layers;
+    VkFormat srgb;
+    VkComponentMapping swizzle;
+    VkImageView sample_srgb;
     VkImageView sample;                               /* every level (and face), for sampling */
     VkImageViewType sample_type;
-    VkImageView att[96];                              /* one level of one face: an attachment */
+    VkImageView att[2][96];                              /* one level of one face: an attachment */
 } vtex_t;
 
 /* A frame in flight: its commands, its ring, its descriptor sets, and its
@@ -188,7 +193,7 @@ static VkFormat g_d24s8;                              /* the depth-stencil forma
 static frame_t F[FRAMES];
 static int g_fi, g_recording;
 static int g_in_pass, g_need_barrier;
-static uint32_t g_pass_rt[4], g_pass_ds;
+static uint32_t g_pass_rt[4], g_pass_ds, g_pass_srgb;
 static int g_pass_w, g_pass_h;
 static VkFormat g_pass_fmt[4], g_pass_dfmt;
 static uint32_t g_pass_ncolor, g_pass_stencil;
@@ -505,10 +510,23 @@ int gpu_is_render_target(const res_t *r) {
 /* ---- textures -------------------------------------------------------------------------------- */
 static res_t *owner(res_t *r) { return r->parent ? OBJ(r->parent, res_t) : r; }
 
-static VkImageView view(vtex_t *t, VkImageViewType type, uint32_t level, uint32_t nlevels, uint32_t layer,
+/* D3D9 controls gamma conversion per sampler and per render pass.
+ * Views share the same pixels, including uploads and mip levels. */
+static VkFormat srgb_format(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_SRGB;
+    case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_SRGB;
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+    case VK_FORMAT_BC2_UNORM_BLOCK: return VK_FORMAT_BC2_SRGB_BLOCK;
+    case VK_FORMAT_BC3_UNORM_BLOCK: return VK_FORMAT_BC3_SRGB_BLOCK;
+    default: return VK_FORMAT_UNDEFINED;
+    }
+}
+
+static VkImageView view(vtex_t *t, VkFormat format, VkImageViewType type, uint32_t level, uint32_t nlevels, uint32_t layer,
                         uint32_t nlayers, int swizzle, VkComponentMapping swz, int depth_only) {
     VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
-    vi.image = t->img, vi.viewType = type, vi.format = t->vf;
+    vi.image = t->img, vi.viewType = type, vi.format = format;
     if (swizzle) vi.components = swz;
     vi.subresourceRange.aspectMask = !t->depth ? VK_IMAGE_ASPECT_COLOR_BIT
                                    : depth_only || !t->stencil ? VK_IMAGE_ASPECT_DEPTH_BIT
@@ -547,6 +565,13 @@ static vtex_t *image_new(VkFormat vf, uint32_t w, uint32_t h, uint32_t d, uint32
     if (t->depth) ii.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, t->rt = 1;
     else if (want_rt && kind != R_VOLUMETEXTURE && (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
         ii.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, t->rt = 1;
+    VkFormat srgb = srgb_format(vf);
+    VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        (t->rt ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT : 0);
+    if (srgb && (features(srgb) & needed) == needed) {
+        ii.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        t->srgb = srgb;
+    }
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(g_dev, &ii, NULL, &t->img) != VK_SUCCESS) {
         fprintf(stderr, "[vulkan] cannot make a %ux%u image of format %d\n", w, h, (int)vf);
@@ -564,7 +589,8 @@ static vtex_t *image_new(VkFormat vf, uint32_t w, uint32_t h, uint32_t d, uint32
     VKC(vkBindImageMemory(g_dev, t->img, t->mem, 0));
     t->sample_type = kind == R_CUBETEXTURE ? VK_IMAGE_VIEW_TYPE_CUBE : kind == R_VOLUMETEXTURE ? VK_IMAGE_VIEW_TYPE_3D
                                                                                                 : VK_IMAGE_VIEW_TYPE_2D;
-    t->sample = view(t, t->sample_type, 0, t->levels, 0, t->layers, has_swz && !t->rt, swz, 1);
+    if (has_swz && !t->rt) t->swizzle = swz;
+    t->sample = view(t, vf, t->sample_type, 0, t->levels, 0, t->layers, 1, t->swizzle, 1);
 
     /* into GENERAL, and cleared: outside a pass */
     end_pass();
@@ -594,8 +620,15 @@ static vtex_t *texture_of(res_t *r) {
     res_t *o = owner(r);
     if (!o->gpu) {
         fmt_t f = fmt(o->format);
-        vtex_t *t = image_new(f.vf, o->width, o->height, o->depth, o->levels, (int)o->kind,
+        o->ui_hd = ui_detail(o);
+        uint32_t scale = o->ui_hd ? 2 : 1;
+        vtex_t *t = image_new(f.vf, o->width*scale, o->height*scale, o->depth, o->levels + !!o->ui_hd, (int)o->kind,
                               (o->usage & 3) || o->kind == R_SURFACE, f.convert, f.has_swz, f.swz);
+        if (!t && o->ui_hd) {
+            o->ui_hd = NULL;
+            t = image_new(f.vf, o->width, o->height, 1, o->levels, R_TEXTURE,
+                          0, f.convert, f.has_swz, f.swz);
+        }
         if (!t) return NULL;
         o->gpu = t;
         /* everything already written, and the levels never written are zero */
@@ -605,10 +638,12 @@ static vtex_t *texture_of(res_t *r) {
     return (vtex_t *)o->gpu;
 }
 /* One level of one face, as an attachment. */
-static VkImageView att_view(vtex_t *t, uint32_t level, uint32_t face) {
+static VkImageView att_view(vtex_t *t, uint32_t level, uint32_t face, int srgb) {
     uint32_t i = (face * 16 + level) % 96;
-    if (!t->att[i]) t->att[i] = view(t, VK_IMAGE_VIEW_TYPE_2D, level, 1, face, 1, 0, SW(IDENTITY, IDENTITY, IDENTITY, IDENTITY), 0);
-    return t->att[i];
+    VkImageView *slot = &t->att[srgb][i];
+    if (!*slot) *slot = view(t, srgb ? t->srgb : t->vf, VK_IMAGE_VIEW_TYPE_2D, level, 1, face, 1,
+                             0, SW(IDENTITY, IDENTITY, IDENTITY, IDENTITY), 0);
+    return *slot;
 }
 
 static void convert_row(int cv, const uint8_t *src, uint8_t *dst, uint32_t w) {
@@ -640,14 +675,26 @@ static void sync_texture(res_t *r) {
     if (t->depth) { for (int f = 0; f < 6; f++) o->dirty[f] = 0; return; }
     end_pass();
     barrier();
+    if (o->ui_hd && (o->dirty[0] & 1)) {
+        uint32_t size = pitch_of(o->format, t->w)*rows_of(o->format, t->h);
+        ralloc_t high = ring_copy(o->ui_hd, size);
+        if (!high.p) return;
+        VkBufferImageCopy copy = {0};
+        copy.bufferOffset = high.off;
+        copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        copy.imageSubresource.layerCount = 1;
+        copy.imageExtent = (VkExtent3D){t->w, t->h, 1};
+        vkCmdCopyBufferToImage(cmd(), high.b, t->img, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+        st_up += size;
+    }
     int bpp = bits_per_pixel(o->format), bb = block_bytes(o->format);
     for (int f = 0; f < faces; f++) {
         uint32_t bits = o->dirty[f];
         o->dirty[f] = 0;
-        for (uint32_t l = 0; bits && l < t->levels; l++, bits >>= 1) {
+        for (uint32_t l = 0; bits && l < o->levels && l < t->levels; l++, bits >>= 1) {
             if (!(bits & 1) || !o->mem[(f * 16 + l) % 96]) continue;
             uint32_t pitch, slice, mem = level_mem(o, l, (uint32_t)f, &pitch, &slice);
-            uint32_t w = level_dim(t->w, l), h = level_dim(t->h, l), d = level_dim(t->d, l);
+            uint32_t w = level_dim(t->w, l + !!o->ui_hd), h = level_dim(t->h, l + !!o->ui_hd), d = level_dim(t->d, l);
             const uint8_t *src = (const uint8_t *)hle_ptr(mem);
             VkBufferImageCopy rg;
             memset(&rg, 0, sizeof rg);
@@ -667,7 +714,7 @@ static void sync_texture(res_t *r) {
             }
             rg.bufferOffset = a.off;
             rg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-            rg.imageSubresource.mipLevel = l, rg.imageSubresource.baseArrayLayer = (uint32_t)f, rg.imageSubresource.layerCount = 1;
+            rg.imageSubresource.mipLevel = l + !!o->ui_hd, rg.imageSubresource.baseArrayLayer = (uint32_t)f, rg.imageSubresource.layerCount = 1;
             rg.imageExtent.width = w, rg.imageExtent.height = h, rg.imageExtent.depth = d;
             vkCmdCopyBufferToImage(cmd(), a.b, t->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
             st_up += t->convert ? (uint64_t)w * 4 * h * d : (uint64_t)slice * d;
@@ -771,9 +818,14 @@ static int pick_device(void) {
     return best;
 }
 static int start_shaderc(void) {
+#ifdef _WIN32
+    g_sclib = dlopen("libshaderc_shared.dll", RTLD_NOW | RTLD_LOCAL);
+    if (!g_sclib) g_sclib = dlopen("shaderc_shared.dll", RTLD_NOW | RTLD_LOCAL);
+#else
     g_sclib = dlopen("libshaderc_shared.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!g_sclib) g_sclib = dlopen("libshaderc_shared.so", RTLD_NOW | RTLD_LOCAL);
-    if (!g_sclib) { fprintf(stderr, "[vulkan] no shaderc (libshaderc_shared.so.1) for the game's shaders\n"); return -1; }
+#endif
+    if (!g_sclib) { fprintf(stderr, "[vulkan] no shaderc for the game's shaders\n"); return -1; }
 #define SCF(field, name) if (!(*(void **)&SC.field = dlsym(g_sclib, "shaderc_" name))) { fprintf(stderr, "[vulkan] shaderc lacks %s\n", name); return -1; }
     SCF(compiler_initialize, "compiler_initialize")
     SCF(compile_options_initialize, "compile_options_initialize")
@@ -793,9 +845,13 @@ static int start_shaderc(void) {
 static int start(void) {
     if (g_started) return g_started > 0 ? 0 : -1;
     g_started = -1;
+#ifdef _WIN32
+    g_lib = dlopen("vulkan-1.dll", RTLD_NOW | RTLD_LOCAL);
+#else
     g_lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!g_lib) g_lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-    if (!g_lib) { fprintf(stderr, "[vulkan] no Vulkan loader (libvulkan.so.1): nothing is drawn\n"); return -1; }
+#endif
+    if (!g_lib) { fprintf(stderr, "[vulkan] no Vulkan loader: nothing is drawn\n"); return -1; }
     gipa = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
     if (!gipa) return -1;
 #define LOAD_G(f) f = (PFN_##f)gipa(VK_NULL_HANDLE, #f);
@@ -940,7 +996,7 @@ static uint32_t face(const res_t *s) { return s->parent ? s->face : 0; }
 
 /* The open pass, for the render targets now set (begun again if they changed). */
 static int pass(dev_t_ *d) {
-    if (g_in_pass && !memcmp(g_pass_rt, d->rt, sizeof g_pass_rt) && g_pass_ds == d->ds && !g_clear_flags) return 1;
+    if (g_in_pass && !memcmp(g_pass_rt, d->rt, sizeof g_pass_rt) && g_pass_ds == d->ds && g_pass_srgb == d->rs[194] && !g_clear_flags) return 1;
     end_pass();
     VkRenderingAttachmentInfo ca[4], da;
     memset(ca, 0, sizeof ca), memset(&da, 0, sizeof da);
@@ -955,14 +1011,15 @@ static int pass(dev_t_ *d) {
         if (!t || !t->rt || t->depth) continue;
         sync_texture(s);
         uint32_t tw = level_dim(t->w, lvl(s)), th = level_dim(t->h, lvl(s));
-        ca[i].imageView = att_view(t, lvl(s), face(s));
+        int srgb = d->rs[194] && t->srgb;
+        ca[i].imageView = att_view(t, lvl(s), face(s), srgb);
         ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         ca[i].loadOp = (g_clear_flags & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         uint32_t c = g_clear_color;
         ca[i].clearValue.color.float32[0] = ((c >> 16) & 255) / 255.0f, ca[i].clearValue.color.float32[1] = ((c >> 8) & 255) / 255.0f;
         ca[i].clearValue.color.float32[2] = (c & 255) / 255.0f, ca[i].clearValue.color.float32[3] = (c >> 24) / 255.0f;
-        g_pass_fmt[i] = t->vf, ncolor = (uint32_t)i + 1;
+        g_pass_fmt[i] = srgb ? t->srgb : t->vf, ncolor = (uint32_t)i + 1;
         if (!w || (int)tw < w) w = (int)tw;
         if (!h || (int)th < h) h = (int)th;
     }
@@ -972,7 +1029,7 @@ static int pass(dev_t_ *d) {
         vtex_t *t = texture_of(z);
         if (t && t->depth) {
             da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-            da.imageView = att_view(t, 0, 0), da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            da.imageView = att_view(t, 0, 0, 0), da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             da.clearValue.depthStencil.depth = g_clear_z, da.clearValue.depthStencil.stencil = g_clear_stencil;
             g_pass_dfmt = t->vf, g_pass_stencil = (uint32_t)t->stencil, has_depth = 1;
@@ -995,7 +1052,7 @@ static int pass(dev_t_ *d) {
     if (has_depth && g_pass_stencil) ri.pStencilAttachment = &sa;
     vkCmdBeginRendering(cmd(), &ri);
     g_in_pass = 1, st_passes++;
-    memcpy(g_pass_rt, d->rt, sizeof g_pass_rt), g_pass_ds = d->ds;
+    memcpy(g_pass_rt, d->rt, sizeof g_pass_rt), g_pass_ds = d->ds, g_pass_srgb = d->rs[194];
     g_pass_w = w, g_pass_h = h, g_pass_ncolor = ncolor;
     return 1;
 }
@@ -1400,7 +1457,11 @@ static map_t g_samplers = { 0 };
 static VkSampler sampler_state(dev_t_ *d, int s, int compare) {
     uint32_t k[12];
     memcpy(k, &d->samp[s][1], 10 * 4);
-    k[10] = (uint32_t)compare, k[11] = 0;
+    k[10] = (uint32_t)compare, k[11] = graphics_filter();
+    if (!compare && d->tex[s] && OBJ(d->tex[s], res_t)->ui_hd) {
+        k[4] = k[5] = k[6] = 2;
+        k[11] = 1;
+    }
     if (!g_samplers.ksize) g_samplers.ksize = sizeof k;
     uint64_t *v = map_slot(&g_samplers, k, 0);
     if (v) return (VkSampler)(uintptr_t)*v;
@@ -1414,8 +1475,10 @@ static VkSampler sampler_state(dev_t_ *d, int s, int compare) {
     sd.mipmapMode = k[6] == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     sd.minLod = (float)k[8];                                 /* MAXMIPLEVEL: the largest level used */
     sd.maxLod = k[6] == 0 ? sd.minLod + 0.25f : VK_LOD_CLAMP_NONE;   /* no mip filter: that one level */
-    if (g_aniso && (k[4] == 3 || k[5] == 3) && k[9] > 1) {
-        float m = (float)(k[9] > 16 ? 16 : k[9]);
+    uint32_t aniso = (k[4] == 3 || k[5] == 3) ? k[9] : 1;
+    if (!compare && k[4] >= 2 && k[5] >= 2 && k[6] && aniso < k[11]) aniso = k[11];
+    if (g_aniso && aniso > 1) {
+        float m = (float)(aniso > 16 ? 16 : aniso);
         sd.anisotropyEnable = VK_TRUE, sd.maxAnisotropy = m < g_limits.maxSamplerAnisotropy ? m : g_limits.maxSamplerAnisotropy;
     }
     if (compare) sd.compareEnable = VK_TRUE, sd.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
@@ -1508,7 +1571,11 @@ static void draw(dev_t_ *d, uint32_t prim, uint32_t count, uint32_t start, int i
         }
         if (!t) t = g_blank[want == DXSO_TEX_CUBE ? 1 : want == DXSO_TEX_3D ? 2 : 0];
         ii[s].sampler = sampler_state(d, s, depth);
-        ii[s].imageView = t->sample, ii[s].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        int srgb = d->samp[s][11] && t->srgb;
+        if (srgb && !t->sample_srgb)
+            t->sample_srgb = view(t, t->srgb, t->sample_type, 0, t->levels, 0, t->layers, 1, t->swizzle, 1);
+        ii[s].imageView = srgb ? t->sample_srgb : t->sample;
+        ii[s].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     }
     if (!pass(d)) return;
     VkCommandBuffer c = cmd();
@@ -1524,6 +1591,7 @@ static void draw(dev_t_ *d, uint32_t prim, uint32_t count, uint32_t start, int i
     vkCmdSetBlendConstants(c, blend);
     vkCmdSetFrontFace(c, VK_FRONT_FACE_CLOCKWISE);
     uint32_t cull = d->rs[22];
+    float glow = ship_material(d, &cull);
     vkCmdSetCullMode(c, cull == 2 ? VK_CULL_MODE_FRONT_BIT : cull == 3 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
     float bias = rsf(d, 195), slope = rsf(d, 175);
     vkCmdSetDepthBiasEnable(c, bias != 0 || slope != 0 ? VK_TRUE : VK_FALSE);
@@ -1549,7 +1617,7 @@ static void draw(dev_t_ *d, uint32_t prim, uint32_t count, uint32_t start, int i
     /* constants and parameters, into the ring; textures; one set */
     dxso_params P = { { -1.0f / vw, 1.0f / vh }, (d->rs[24] & 255) / 255.0f, d->rs[15] ? d->rs[25] : 0,
                       { ((d->rs[34] >> 16) & 255) / 255.0f, ((d->rs[34] >> 8) & 255) / 255.0f, (d->rs[34] & 255) / 255.0f, 1.0f },
-                      d->rs[28] != 0, { 0 } };
+                      d->rs[28] ? 1 + d->rs[35] : 0, { rsf(d, 36), rsf(d, 37), rsf(d, 38) }, glow };
     ralloc_t ub[7] = { consts(d, 0, d->vsc, sizeof d->vsc), consts(d, 1, d->vsi, sizeof d->vsi), consts(d, 2, d->vsb, sizeof d->vsb),
                        params(&P), consts(d, 3, d->psc, sizeof d->psc), consts(d, 4, d->psi, sizeof d->psi),
                        consts(d, 5, d->psb, sizeof d->psb) };
@@ -1786,6 +1854,7 @@ static void window_show(void) {
     /* The window shows the copy where it is (else a 4 MB memcpy a frame):
      * the flip at the end of this Present shows it, and the GPU writes it
      * again only in a later frame, after this flip. */
+    if (graphics_aa()) edge_aa((uint32_t *)F[best].show.map, g_show_w, g_show_h);
     hle_gdi_window_surface(F[best].show.map, (int)g_show_w, (int)g_show_h, (int)g_show_w * 4, 32);
     g_shown = newest;
     hle_gdi_window_changed();                           /* shown by the flip at the end of Present */

@@ -20,6 +20,9 @@
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <SDL2/SDL.h>
+#include "graphics.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +55,7 @@ static uint32_t ring_size(void) {
     int pass_w, pass_h;
     id<MTLBuffer> ring[FRAMES];
     uint32_t ring_used;
+    id<MTLBuffer> spare[FRAMES];               /* reuse one overflow per in-flight slot */
     id<MTLBuffer> over;                        /* this frame's ring was full: where it goes on */
     uint32_t over_used;
     NSMutableArray<id<MTLBuffer>> *extras;     /* ...every such buffer, kept until the GPU is done with the frame */
@@ -76,6 +80,9 @@ static uint32_t ring_size(void) {
 @end
 
 static STLGpu *G;
+#include "metal_present.inc"
+#include "metal_cache.inc"
+
 
 /* STL_TRACE_FRAME=N: every draw, clear and StretchRect of frame N, said. */
 static int tracing(void) {
@@ -152,6 +159,11 @@ static id<MTLTexture> make_texture(res_t *r) {
     td.pixelFormat = f.pf;
     td.width = r->width ? r->width : 1, td.height = r->height ? r->height : 1;
     td.mipmapLevelCount = r->levels ? r->levels : 1;
+    if (r->ui_hd) {
+        td.width *= 2;
+        td.height *= 2;
+        td.mipmapLevelCount += 1;
+    }
     td.textureType = r->kind == R_CUBETEXTURE ? MTLTextureTypeCube : r->kind == R_VOLUMETEXTURE ? MTLTextureType3D
                                                                                                 : MTLTextureType2D;
     if (r->kind == R_VOLUMETEXTURE) td.depth = r->depth ? r->depth : 1;
@@ -168,7 +180,12 @@ static id<MTLTexture> make_texture(res_t *r) {
 static id<MTLTexture> texture_of(res_t *r) {
     res_t *o = owner(r);
     if (!o->gpu) {
+        o->ui_hd = ui_detail(o);
         id<MTLTexture> t = make_texture(o);
+        if (!t && o->ui_hd) {
+            o->ui_hd = NULL;
+            t = make_texture(o);
+        }
         if (!t) return nil;
         o->gpu = (__bridge_retained void *)t;
         /* everything already written, and the levels never written are zero */
@@ -198,8 +215,15 @@ static void convert_row(int cv, const uint8_t *src, uint8_t *dst, uint32_t w) {
 /* The levels written since they went up, up. */
 static void sync_texture(res_t *r) {
     res_t *o = owner(r);
+    if (o->gpu && !(o->dirty[0] | o->dirty[1] | o->dirty[2] |
+                    o->dirty[3] | o->dirty[4] | o->dirty[5])) return;
     id<MTLTexture> t = texture_of(o);
     if (!t || is_depth_pf(t.pixelFormat)) { for (int f = 0; f < 6; f++) o->dirty[f] = 0; return; }
+    if (o->ui_hd && (o->dirty[0] & 1)) {
+        uint32_t row = pitch_of(o->format, o->width*2);
+        [t replaceRegion:MTLRegionMake2D(0, 0, o->width*2, o->height*2)
+             mipmapLevel:0 withBytes:o->ui_hd bytesPerRow:row];
+    }
     fmt_t fm = fmt(o->format);
     int faces = o->kind == R_CUBETEXTURE ? 6 : 1;
     for (int f = 0; f < faces; f++) {
@@ -214,19 +238,44 @@ static void sync_texture(res_t *r) {
             MTLRegion rg = o->kind == R_VOLUMETEXTURE ? MTLRegionMake3D(0, 0, 0, w, h, d) : MTLRegionMake2D(0, 0, w, h);
             if (fm.convert) {
                 uint8_t *tmp = malloc((size_t)w * 4 * h * d);
-                for (uint32_t z = 0; z < d; z++)
-                    for (uint32_t y = 0; y < h; y++)
-                        convert_row(fm.convert, src + z * slice + y * pitch, tmp + ((size_t)z * h + y) * w * 4, w);
+                if (!tmp) { o->dirty[f] |= 1u << l; continue; }
+                /* Split large CPU conversions into independent strips. All
+                 * workers finish before the Metal upload or the next lock. */
+                size_t rows = (size_t)h * d;
+                size_t jobs = rows * w >= 262144 ? 8 : 1;
+                void (^convert)(size_t) = ^(size_t job) {
+                    for (size_t row = rows * job / jobs; row < rows * (job + 1) / jobs; row++)
+                        convert_row(fm.convert, src + row/h * slice + row%h * pitch, tmp + row * w * 4, w);
+                };
+                if (jobs == 1) convert(0);
+                else dispatch_apply(jobs, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), convert);
                 [t replaceRegion:rg mipmapLevel:l slice:(NSUInteger)f withBytes:tmp bytesPerRow:w * 4 bytesPerImage:(NSUInteger)w * 4 * h];
                 free(tmp);
             } else {
-                [t replaceRegion:rg mipmapLevel:l slice:(NSUInteger)f withBytes:src bytesPerRow:pitch bytesPerImage:slice];
+                [t replaceRegion:rg mipmapLevel:(l + !!o->ui_hd) slice:(NSUInteger)f withBytes:src bytesPerRow:pitch bytesPerImage:slice];
             }
         }
     }
 }
 
 /* ---- command buffers and the ring ---------------------------------------- */
+/* Constant buffers remain bound across draws in a single render encoder.
+ * Clear quads and the fixed-function path also write slot zero. */
+static struct {
+    dev_t_ *device;
+    uint32_t version[6];
+    dxso_params params;
+    int vs, ps;
+    void *pipeline, *depth, *samplers[16];
+    uint32_t stencil, blend, cull, fill, slope;
+    MTLViewport viewport;
+    MTLScissorRect scissor;
+    /* The command buffer retains resources until after this pass. */
+    void *textures[16], *buffers[16];
+    uint32_t srgb[16];
+    NSUInteger offsets[16];
+} bound;
+
 static void end_encoder(void) {
     if (G->enc) { [G->enc endEncoding]; G->enc = nil; }
     memset(G->pass_rt, 0, sizeof G->pass_rt), G->pass_ds = 0;
@@ -259,8 +308,13 @@ static uint32_t ring_alloc(uint32_t n, id<MTLBuffer> *buf) {
         return at;
     }
     NSUInteger len = n > RING_SIZE ? n : RING_SIZE;
-    id<MTLBuffer> b = [G->dev newBufferWithLength:len options:MTLResourceStorageModeShared];
-    if (!b) { *buf = nil; return 0; }
+    int reusable = !G->over && len == RING_SIZE;
+    id<MTLBuffer> b = reusable ? G->spare[G->ring_i] : nil;
+    if (!b) {
+        b = [G->dev newBufferWithLength:len options:MTLResourceStorageModeShared];
+        if (!b) { *buf = nil; return 0; }
+        if (reusable) G->spare[G->ring_i] = b;
+    }
     static int said;
     if (!said++) fprintf(stderr, "[metal] a frame needed more than its %u MB ring: it goes on in another\n", RING_SIZE >> 20);
     if (!G->extras) G->extras = [NSMutableArray new];
@@ -287,11 +341,24 @@ static id<MTLBuffer> buffer_of(res_t *r, uint32_t *offset) {
         if (r->dirty[0]) { memcpy([b contents], hle_ptr(r->mem[0]), r->size); r->dirty[0] = 0; }
         return b;
     }
-    id<MTLBuffer> b;                                        /* dynamic: copied into the ring when it changed */
-    if (r->dirty[0] || r->gpu_frame != G->gen + 1 || !r->gpu_ring) {
-        r->gpu_offset = ring_copy(hle_ptr(r->mem[0]), r->size, &b);
-        r->gpu_ring = (__bridge void *)b;                   /* this frame's: the ring, or a buffer it went on in */
-        r->gpu_frame = G->gen + 1;
+    /* NOOVERWRITE appends to the same allocation. DISCARD needs a new
+     * allocation but only its locked range is defined. At frame boundaries
+     * preserve all bytes, including those still in use from earlier draws. */
+    int fresh = r->gpu_frame != G->gen + 1 || !r->gpu_ring;
+    if (fresh || r->dirty[0]) {
+        uint32_t lo = r->lock_lo, hi = r->lock_hi < r->size ? r->lock_hi : r->size;
+        if (fresh || (r->dirty[0] & RD_NEW)) {
+            id<MTLBuffer> b;
+            r->gpu_offset = ring_alloc(r->size ? r->size : 16, &b);
+            if (!b) return nil;
+            r->gpu_ring = (__bridge void *)b;
+            r->gpu_frame = G->gen + 1;
+            if (fresh || !(r->dirty[0] & RD_DISCARD)) lo = 0, hi = r->size;
+        }
+        id<MTLBuffer> b = (__bridge id<MTLBuffer>)r->gpu_ring;
+        if (hi > lo)
+            memcpy((uint8_t *)b.contents + r->gpu_offset + lo,
+                   (const uint8_t *)hle_ptr(r->mem[0]) + lo, hi - lo);
         r->dirty[0] = 0;
     }
     *offset = r->gpu_offset;
@@ -319,6 +386,8 @@ void gpu_device(dev_t_ *d) {
         G->dev = MTLCreateSystemDefaultDevice();
         if (!G->dev) { fprintf(stderr, "[metal] no Metal device\n"); return; }
         G->queue = [G->dev newCommandQueue];
+        display_init();
+        cache_init();
         for (int i = 0; i < FRAMES; i++) G->ring[i] = [G->dev newBufferWithLength:RING_SIZE options:MTLResourceStorageModeShared];
         G->inflight = dispatch_semaphore_create(FRAMES - 1);
         G->fixed = [NSMutableDictionary new];
@@ -390,6 +459,7 @@ static id<MTLRenderCommandEncoder> pass(dev_t_ *d) {
         }
     }
     G->clear_flags = 0;
+    memset(&bound, 0, sizeof bound);
     G->enc = [command() renderCommandEncoderWithDescriptor:rp];
     memcpy(G->pass_rt, d->rt, sizeof G->pass_rt), G->pass_ds = d->ds;
     G->pass_srgb = d->rs[194];
@@ -434,6 +504,8 @@ static void clear_quads(dev_t_ *d, const int32_t *rects, uint32_t n, uint32_t fl
         sd.depthStencilPassOperation = MTLStencilOperationReplace;
         dd.frontFaceStencil = sd, dd.backFaceStencil = sd;
     }
+    /* A clear changes encoder state even if all rectangles are empty. */
+    memset(&bound, 0, sizeof bound);
     [enc setRenderPipelineState:pl];
     [enc setDepthStencilState:[G->dev newDepthStencilStateWithDescriptor:dd]];
     [enc setStencilReferenceValue:stencil];
@@ -520,31 +592,14 @@ static id<MTLFunction> shader(dev_t_ *d, uint32_t obj, int pixel) {
         }
     }
     for (int i = 0; i < 4; i++) if (b->fn[i] && b->variant_key[i] == key) return (__bridge id<MTLFunction>)b->fn[i];
-    dxso_options opt = { { 0 }, 0 };
-    for (int s = 0; s < 8; s++) {
-        int k = (key >> (2 * s)) & 3;
-        opt.sampler_type[s] = (uint8_t)(k == 1 ? DXSO_TEX_CUBE : k == 2 ? DXSO_TEX_3D : DXSO_TEX_2D);
-        if (k == 3) opt.sampler_depth |= (uint16_t)(1u << s);
-    }
-    dxso_shader s;
-    if (dxso_translate((const uint32_t *)hle_ptr(b->code), b->len / 4, &opt, &s) != 0) {
-        fprintf(stderr, "[metal] a %s shader is not translated: %s\n", pixel ? "pixel" : "vertex", s.error);
-        b->translated = -1;
-        return nil;
-    }
-    NSError *e = nil;
-    id<MTLLibrary> lib = [G->dev newLibraryWithSource:[NSString stringWithUTF8String:s.text] options:nil error:&e];
-    id<MTLFunction> f = [lib newFunctionWithName:@"dxso_main"];
+    STLShaderJob *job = shader_job(b, key, 0);
+    id<MTLFunction> f = job->function;
     if (!f) {
-        fprintf(stderr, "[metal] a shader does not compile: %s\n", e.localizedDescription.UTF8String);
+        fprintf(stderr, "[metal] %s shader: %s\n", pixel ? "pixel" : "vertex", job->result.error);
         b->translated = -1;
-        dxso_free(&s);
         return nil;
     }
-    free(b->info.text);
-    b->info = s;
-    b->info.text = NULL;
-    free(s.text);
+    b->info = job->result;
     b->translated = 1;
     int slot = 0;
     while (slot < 4 && b->fn[slot]) slot++;
@@ -667,8 +722,13 @@ static id<MTLRenderPipelineState> pipeline(dev_t_ *d, id<MTLFunction> vs, id<MTL
         if (k.sep) k.srca = d->rs[207], k.dsta = d->rs[208], k.opa = d->rs[209];
     }
     k.mask[0] = d->rs[168] & 15, k.mask[1] = d->rs[190] & 15, k.mask[2] = d->rs[191] & 15, k.mask[3] = d->rs[192] & 15;
+    static pkey_t last;
+    static id<MTLRenderPipelineState> cached;
+    if (cached && !memcmp(&last, &k, sizeof k)) return cached;
     NSData *key = [NSData dataWithBytes:&k length:sizeof k];
     id<MTLRenderPipelineState> st = G->pipelines[key];
+    last = k;
+    cached = st;
     if (st) return st;
 
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
@@ -723,13 +783,18 @@ static id<MTLRenderPipelineState> pipeline(dev_t_ *d, id<MTLFunction> vs, id<MTL
     if (k.depth) pd.depthAttachmentPixelFormat = (MTLPixelFormat)k.depth;
     if (k.stencil) pd.stencilAttachmentPixelFormat = (MTLPixelFormat)k.depth;
     NSError *e = nil;
+    /* The first two key fields are process-local function pointers. */
+    NSURL *url = pipeline_url(pd, k.e, sizeof k - offsetof(pkey_t, e));
+    st = load_pipeline(pd, url);
+    if (st) return cached = G->pipelines[key] = st;
     st = [G->dev newRenderPipelineStateWithDescriptor:pd error:&e];
     if (!st) {
         static int told;
         if (told++ < 10) fprintf(stderr, "[metal] pipeline: %s\n", e.localizedDescription.UTF8String);
         return nil;
     }
-    G->pipelines[key] = st;
+    archive_pipeline(pd, url);
+    cached = G->pipelines[key] = st;
     return st;
 }
 
@@ -759,8 +824,13 @@ static id<MTLDepthStencilState> depth_state(dev_t_ *d) {
             if (k[10]) k[11] = d->rs[186], k[12] = d->rs[187], k[13] = d->rs[188], k[14] = d->rs[189];
         }
     }
+    static uint32_t last[16];
+    static id<MTLDepthStencilState> cached;
+    if (cached && !memcmp(last, k, sizeof k)) return cached;
+    memcpy(last, k, sizeof k);
     NSData *key = [NSData dataWithBytes:k length:sizeof k];
     id<MTLDepthStencilState> st = G->depths[key];
+    cached = st;
     if (st) return st;
     MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
     dd.depthCompareFunction = k[0] ? cmpf(k[2]) : MTLCompareFunctionAlways;
@@ -780,7 +850,7 @@ static id<MTLDepthStencilState> depth_state(dev_t_ *d) {
         }
     }
     st = [G->dev newDepthStencilStateWithDescriptor:dd];
-    G->depths[key] = st;
+    cached = G->depths[key] = st;
     return st;
 }
 
@@ -792,9 +862,18 @@ static MTLSamplerAddressMode addr(uint32_t a) {
 static id<MTLSamplerState> sampler_state(dev_t_ *d, int s, int compare) {
     uint32_t k[12];
     memcpy(k, &d->samp[s][1], 10 * 4);
-    k[10] = (uint32_t)compare, k[11] = 0;
+    k[10] = (uint32_t)compare, k[11] = graphics_filter();
+    if (!compare && d->tex[s] && OBJ(d->tex[s], res_t)->ui_hd) {
+        k[4] = k[5] = k[6] = 2;
+        k[11] = 1;
+    }
+    static uint32_t last[16][12];
+    static id<MTLSamplerState> cached[16];
+    if (cached[s] && !memcmp(last[s], k, sizeof k)) return cached[s];
+    memcpy(last[s], k, sizeof k);
     NSData *key = [NSData dataWithBytes:k length:sizeof k];
     id<MTLSamplerState> st = G->samplers[key];
+    cached[s] = st;
     if (st) return st;
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
     sd.sAddressMode = addr(k[0]), sd.tAddressMode = addr(k[1]), sd.rAddressMode = addr(k[2]);
@@ -806,13 +885,27 @@ static id<MTLSamplerState> sampler_state(dev_t_ *d, int s, int compare) {
     sd.mipFilter = k[6] == 0 ? MTLSamplerMipFilterNotMipmapped : k[6] == 1 ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear;
     if (k[8]) sd.lodMinClamp = (float)k[8];                  /* MAXMIPLEVEL: the largest level used */
     if (k[4] == 3 || k[5] == 3) sd.maxAnisotropy = k[9] > 1 ? (k[9] > 16 ? 16 : k[9]) : 1;
+    /* Improve oblique surfaces without changing point-sampled UI atlases
+     * or comparison samplers. Keep higher requests from the game. */
+    if (!compare && k[4] >= 2 && k[5] >= 2 && k[6] && sd.maxAnisotropy < k[11])
+        sd.maxAnisotropy = k[11];
     if (compare) sd.compareFunction = MTLCompareFunctionLessEqual;
     st = [G->dev newSamplerStateWithDescriptor:sd];
-    G->samplers[key] = st;
+    cached[s] = G->samplers[key] = st;
     return st;
 }
 
 /* ---- draws -------------------------------------------------------------------------- */
+static void bind_stream(id<MTLRenderCommandEncoder> enc, int i, id<MTLBuffer> b, NSUInteger offset) {
+    if (bound.buffers[i] != (__bridge void *)b) {
+        [enc setVertexBuffer:b offset:offset atIndex:8 + (NSUInteger)i];
+        bound.buffers[i] = (__bridge void *)b;
+    } else if (bound.offsets[i] != offset) {
+        [enc setVertexBufferOffset:offset atIndex:8 + (NSUInteger)i];
+    }
+    bound.offsets[i] = offset;
+}
+
 static uint32_t vertices_of(uint32_t prim, uint32_t count) {
     switch (prim) {
     case 1: return count;                                   /* points */
@@ -918,23 +1011,51 @@ void gpu_draw(dev_t_ *d, uint32_t prim, uint32_t count, uint32_t start, int inde
     blob_t *vsb = d->vs ? OBJ(d->vs, blob_t) : &fixed_layout;
     id<MTLRenderPipelineState> pl = pipeline(d, vs, ps, vsb, strides);
     if (!pl) { G->skipped_shader++; return; }
-    [enc setRenderPipelineState:pl];
-    [enc setDepthStencilState:depth_state(d)];
-    [enc setStencilReferenceValue:d->rs[57]];
+    if (bound.pipeline != (__bridge void *)pl) {
+        [enc setRenderPipelineState:pl];
+        bound.pipeline = (__bridge void *)pl;
+    }
+    id<MTLDepthStencilState> depth_state_obj = depth_state(d);
+    if (bound.depth != (__bridge void *)depth_state_obj) {
+        [enc setDepthStencilState:depth_state_obj];
+        bound.depth = (__bridge void *)depth_state_obj;
+    }
+    int fresh = bound.device != d;
+    if (fresh || bound.stencil != d->rs[57]) {
+        [enc setStencilReferenceValue:d->rs[57]];
+        bound.stencil = d->rs[57];
+    }
     uint32_t bfc = d->rs[193];
-    [enc setBlendColorRed:((bfc >> 16) & 255) / 255.0f green:((bfc >> 8) & 255) / 255.0f blue:(bfc & 255) / 255.0f alpha:(bfc >> 24) / 255.0f];
-    [enc setFrontFacingWinding:MTLWindingClockwise];
+    if (fresh || bound.blend != bfc) {
+        [enc setBlendColorRed:((bfc >> 16) & 255) / 255.0f green:((bfc >> 8) & 255) / 255.0f blue:(bfc & 255) / 255.0f alpha:(bfc >> 24) / 255.0f];
+        bound.blend = bfc;
+    }
+    if (fresh) [enc setFrontFacingWinding:MTLWindingClockwise];
     uint32_t cull = d->rs[22];
-    [enc setCullMode:cull == 2 ? MTLCullModeFront : cull == 3 ? MTLCullModeBack : MTLCullModeNone];
-    [enc setTriangleFillMode:d->rs[8] == 2 ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+    float glow = ship_material(d, &cull);
+    if (fresh || bound.cull != cull) {
+        [enc setCullMode:cull == 2 ? MTLCullModeFront : cull == 3 ? MTLCullModeBack : MTLCullModeNone];
+        bound.cull = cull;
+    }
+    if (fresh || bound.fill != d->rs[8]) {
+        [enc setTriangleFillMode:d->rs[8] == 2 ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+        bound.fill = d->rs[8];
+    }
     float bias = d->ds && d->rs[7] && prim >= 4 ? rsf(d, 195) : 0;
-    [enc setDepthBias:0 slopeScale:rsf(d, 175) clamp:0];
+    if (fresh || bound.slope != d->rs[175]) {
+        [enc setDepthBias:0 slopeScale:rsf(d, 175) clamp:0];
+        bound.slope = d->rs[175];
+    }
     /* viewport, scissor: within the pass's target */
     float vx = (float)d->viewport[0], vy = (float)d->viewport[1], vw = (float)d->viewport[2], vh = (float)d->viewport[3];
     float zn, zf;
     memcpy(&zn, &d->viewport[4], 4), memcpy(&zf, &d->viewport[5], 4);
     if (vw <= 0 || vh <= 0) vw = (float)G->pass_w, vh = (float)G->pass_h;
-    [enc setViewport:biased_viewport((MTLViewport){ vx, vy, vw, vh, zn, zf }, bias)];
+    MTLViewport vp = biased_viewport((MTLViewport){ vx, vy, vw, vh, zn, zf }, bias);
+    if (fresh || memcmp(&vp, &bound.viewport, sizeof vp)) {
+        [enc setViewport:vp];
+        bound.viewport = vp;
+    }
     MTLScissorRect sc = { 0, 0, (NSUInteger)G->pass_w, (NSUInteger)G->pass_h };
     if (d->rs[174]) {
         int x0 = (int)d->scissor[0], y0 = (int)d->scissor[1], x1 = (int)d->scissor[2], y1 = (int)d->scissor[3];
@@ -945,28 +1066,44 @@ void gpu_draw(dev_t_ *d, uint32_t prim, uint32_t count, uint32_t start, int inde
         if (x1 <= x0 || y1 <= y0) return;
         sc = (MTLScissorRect){ (NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0) };
     }
-    [enc setScissorRect:sc];
+    if (fresh || memcmp(&sc, &bound.scissor, sizeof sc)) {
+        [enc setScissorRect:sc];
+        bound.scissor = sc;
+    }
     /* constants and parameters */
     dxso_params P = { { -1.0f / vw, 1.0f / vh }, (d->rs[24] & 255) / 255.0f, d->rs[15] ? d->rs[25] : 0,
                       { ((d->rs[34] >> 16) & 255) / 255.0f, ((d->rs[34] >> 8) & 255) / 255.0f, (d->rs[34] & 255) / 255.0f, 1.0f },
-                      d->rs[28] ? 1 + d->rs[35] : 0, { rsf(d, 36), rsf(d, 37), rsf(d, 38) } };
-    if (d->vs) [enc setVertexBytes:d->vsc length:sizeof d->vsc atIndex:0];
-    else fixed_vertices(d, enc, vx, vy, vw, vh);
-    [enc setVertexBytes:d->vsi length:sizeof d->vsi atIndex:1];
-    [enc setVertexBytes:d->vsb length:sizeof d->vsb atIndex:2];
-    [enc setVertexBytes:&P length:sizeof P atIndex:3];
+                      d->rs[28] ? 1 + d->rs[35] : 0, { rsf(d, 36), rsf(d, 37), rsf(d, 38) }, glow };
+    if (!d->vs) fixed_vertices(d, enc, vx, vy, vw, vh);
+    else if (fresh || !bound.vs || bound.version[0] != d->cver[0])
+        [enc setVertexBytes:d->vsc length:sizeof d->vsc atIndex:0];
+    if (fresh || bound.version[1] != d->cver[1])
+        [enc setVertexBytes:d->vsi length:sizeof d->vsi atIndex:1];
+    if (fresh || bound.version[2] != d->cver[2])
+        [enc setVertexBytes:d->vsb length:sizeof d->vsb atIndex:2];
     if (d->ps) {
-        [enc setFragmentBytes:d->psc length:sizeof d->psc atIndex:0];
+        if (fresh || !bound.ps || bound.version[3] != d->cver[3])
+            [enc setFragmentBytes:d->psc length:sizeof d->psc atIndex:0];
         samplers = OBJ(d->ps, blob_t)->info.samplers_used;
     } else {
         ff_pixel f = { .factor = d->rs[60], .specular = d->rs[29] };
         memcpy(f.stage, d->tss, sizeof f.stage);
         [enc setFragmentBytes:&f length:sizeof f atIndex:0];
     }
-    [enc setFragmentBytes:d->psi length:sizeof d->psi atIndex:1];
-    [enc setFragmentBytes:d->psb length:sizeof d->psb atIndex:2];
-    [enc setFragmentBytes:&P length:sizeof P atIndex:3];
-    [enc setVertexBuffer:G->zeros offset:0 atIndex:7];
+    if (fresh || bound.version[4] != d->cver[4])
+        [enc setFragmentBytes:d->psi length:sizeof d->psi atIndex:1];
+    if (fresh || bound.version[5] != d->cver[5])
+        [enc setFragmentBytes:d->psb length:sizeof d->psb atIndex:2];
+    if (fresh || memcmp(&P, &bound.params, sizeof P)) {
+        [enc setVertexBytes:&P length:sizeof P atIndex:3];
+        [enc setFragmentBytes:&P length:sizeof P atIndex:3];
+        bound.params = P;
+    }
+    if (fresh) [enc setVertexBuffer:G->zeros offset:0 atIndex:7];
+    bound.device = d;
+    bound.vs = !!d->vs;
+    bound.ps = !!d->ps;
+    memcpy(bound.version, d->cver, sizeof bound.version);
     /* textures */
     for (int s = 0; s < 16; s++) {
         if (!((samplers >> s) & 1)) continue;
@@ -979,8 +1116,19 @@ void gpu_draw(dev_t_ *d, uint32_t prim, uint32_t count, uint32_t start, int inde
             depth = t && is_depth_pf(t.pixelFormat);
         }
         if (!t) continue;
-        [enc setFragmentTexture:(d->samp[s][11] ? srgb_view(t) : t) atIndex:(NSUInteger)s];
-        [enc setFragmentSamplerState:sampler_state(d, s, depth) atIndex:(NSUInteger)s];
+        /* Compare before creating a new sRGB view. Dirty levels still
+         * upload above even when the binding hasn't changed. */
+        uint32_t srgb = d->samp[s][11];
+        if (bound.textures[s] != (__bridge void *)t || bound.srgb[s] != srgb) {
+            [enc setFragmentTexture:(srgb ? srgb_view(t) : t) atIndex:(NSUInteger)s];
+            bound.textures[s] = (__bridge void *)t;
+            bound.srgb[s] = srgb;
+        }
+        id<MTLSamplerState> sampler = sampler_state(d, s, depth);
+        if (bound.samplers[s] != (__bridge void *)sampler) {
+            [enc setFragmentSamplerState:sampler atIndex:(NSUInteger)s];
+            bound.samplers[s] = (__bridge void *)sampler;
+        }
     }
     /* vertices */
     uint32_t nverts = indexed ? min_index + num_vertices : vertices_of(prim, count);
@@ -988,13 +1136,14 @@ void gpu_draw(dev_t_ *d, uint32_t prim, uint32_t count, uint32_t start, int inde
         id<MTLBuffer> b;
         uint32_t at = ring_copy(hle_ptr(up_va), nverts * up_stride, &b);
         if (!b) return;
-        [enc setVertexBuffer:b offset:at atIndex:8];
+        bind_stream(enc, 0, b, at);
     } else {
         for (int i = 0; i < 16; i++) {
             if (!d->stream[i][0]) continue;
             uint32_t off;
             id<MTLBuffer> b = buffer_of(OBJ(d->stream[i][0], res_t), &off);
-            [enc setVertexBuffer:b offset:off + d->stream[i][1] atIndex:8 + (NSUInteger)i];
+            if (!b) return;
+            bind_stream(enc, i, b, off + d->stream[i][1]);
         }
     }
     MTLPrimitiveType mp = mprim(prim);
@@ -1149,7 +1298,9 @@ static id<MTLBuffer> g_show[SHOW];
 static _Atomic uint64_t g_show_done[SHOW];             /* the frame each holds, once the GPU is done */
 static uint64_t g_show_seq, g_shown;
 static int g_show_w, g_show_h;
-static uint8_t *g_win_px;                               /* what the window surface is */
+/* The displayed buffer is held outside the ring until the next complete
+ * frame replaces it. The GPU never writes into the active window surface. */
+static id<MTLBuffer> g_displayed;
 
 /* The copy of this frame, into the buffer least recently started. */
 static void window_copy(dev_t_ *d, id<MTLCommandBuffer> c) {
@@ -1159,10 +1310,8 @@ static void window_copy(dev_t_ *d, id<MTLCommandBuffer> c) {
     int w = (int)t.width, h = (int)t.height;
     if (w != g_show_w || h != g_show_h) {               /* a new size: the old copies are of no use */
         for (int i = 0; i < SHOW; i++) g_show[i] = nil, atomic_store(&g_show_done[i], 0);
-        free(g_win_px);
-        g_win_px = calloc((size_t)w * (size_t)h, 4);
-        g_show_w = w, g_show_h = h, g_shown = 0;
-        hle_gdi_window_surface(g_win_px, w, h, w * 4, 32);
+        g_show_w = w, g_show_h = h;
+        g_shown = g_show_seq;   /* ignore late completions at the previous size */
     }
     int i = (int)(g_show_seq % SHOW);
     NSUInteger n = (NSUInteger)w * (NSUInteger)h * 4;
@@ -1186,9 +1335,11 @@ static void window_show(void) {
         if (s > newest) newest = s, best = i;
     }
     if (best < 0) return;
-    memcpy(g_win_px, g_show[best].contents, (size_t)g_show_w * (size_t)g_show_h * 4);
+    id<MTLBuffer> previous = g_displayed;
+    g_displayed = g_show[best];
+    hle_gdi_window_surface(g_displayed.contents, g_show_w, g_show_h, g_show_w * 4, 32);
+    g_show[best] = previous.length == g_displayed.length ? previous : nil;
     g_shown = newest;
-    hle_gdi_window_changed();                           /* shown by the flip at the end of Present */
 }
 
 /* Autoreleased objects (command buffers, encoders, descriptors) are let go
@@ -1203,24 +1354,60 @@ static void frame_pool(void) {
     g_pool = objc_autoreleasePoolPush(), g_pool_thread = pthread_self();
 }
 
+/* GPU execution overlaps CPU work. Report it independently of the waits. */
+static _Atomic uint64_t gpu_us, completed;
+static int timings;
+static double acquire_ms, wait_ms, pace_ms;
+static unsigned frames;
+
 void gpu_present(dev_t_ *d) {
     if (!G) return;
     end_encoder();
     id<MTLCommandBuffer> c = command();
-    if (!stl_headless) window_copy(d, c);
+    if (!G->frame) timings = getenv("STL_FRAME_STATS") != NULL;
+    double start = timings ? CACurrentMediaTime() : 0;
+    int direct = !stl_headless && display_frame(d, c);
+    if (!stl_headless && !direct) window_copy(d, c);
     dispatch_semaphore_t sem = G->inflight;
     NSArray *keep = G->extras;                          /* the frame's overflow buffers: until the GPU is done */
-    [c addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; (void)keep; dispatch_semaphore_signal(sem); }];
+    [c addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        (void)keep;
+        if (timings && b.GPUEndTime >= b.GPUStartTime) {
+            atomic_fetch_add(&gpu_us, (uint64_t)((b.GPUEndTime - b.GPUStartTime)*1e6));
+            atomic_fetch_add(&completed, 1);
+        }
+        if (b.error) fprintf(stderr, "[metal] command error: %s\n", b.error.localizedDescription.UTF8String);
+        dispatch_semaphore_signal(sem);
+    }];
     G->extras = nil, G->over = nil, G->over_used = 0;
     [c commit];
     G->cmd = nil;
+    double submitted = timings ? CACurrentMediaTime() : 0;
     dispatch_semaphore_wait(G->inflight, DISPATCH_TIME_FOREVER);
-    if (!stl_headless) {
+    double ready = timings ? CACurrentMediaTime() : 0;
+    if (direct) display_pace();
+    else if (!stl_headless) {
         window_show();
         /* Shown as a flip, and paced as one: held to the display's refresh,
          * near 60 a second (HLE_MAX_FPS), where the game would otherwise
          * draw as many frames as the machine allows (490 a second here). */
         hle_screen_flip();
+    }
+    if (timings) {
+        acquire_ms += (submitted - start)*1000;
+        wait_ms += (ready - submitted)*1000;
+        pace_ms += (CACurrentMediaTime() - ready)*1000;
+        if (++frames == 120) {
+            uint64_t n = atomic_exchange(&completed, 0), us = atomic_exchange(&gpu_us, 0);
+            fprintf(stderr, "[metal] %s GPU %.2f ms, submit %.2f ms, wait %.2f ms, pace %.2f ms\n",
+                    direct ? "direct" : stl_headless ? "offscreen" : "SDL",
+                    n ? us / (1000.0*n) : 0, acquire_ms/frames, wait_ms/frames, pace_ms/frames);
+            if (G->frame % 600 == 599 || G->frame == 119)
+                fprintf(stderr, "[metal] %lu shader jobs, %u/%lu pipelines from disk\n",
+                        (unsigned long)shader_jobs.count, archive_hits, (unsigned long)G->pipelines.count);
+            frames = 0;
+            acquire_ms = wait_ms = pace_ms = 0;
+        }
     }
     G->frame++;
     G->ring_i = (G->ring_i + 1) % FRAMES, G->ring_used = 0;

@@ -1,6 +1,6 @@
 /*
  * d3d9_int.h - what d3d9.c (the interfaces, the state) and the GPU side
- * (d3d9_metal.m on a Mac, d3d9_vulkan.c on Linux) share: the records behind
+ * (d3d9_metal.m on a Mac, d3d9_vulkan.c on Linux and Windows) share: the records behind
  * the COM objects, and the GPU calls.
  *
  * Every object is an hle_com_new block: vtable, reference count, then at +8
@@ -37,6 +37,7 @@ typedef struct {
     uint64_t gpu_frame;       /* a dynamic buffer: the frame its copy is from */
     uint32_t gpu_offset;      /* ...and where in that frame's ring */
     void *gpu_ring;           /* ...which buffer: the ring, or one it went on in (not retained: the frame keeps it) */
+    const uint8_t *ui_hd;     /* additional sampled level, never guest-visible */
     void *gpu_map;            /* ...and where the CPU sees that copy (Vulkan) */
 } res_t;
 
@@ -102,6 +103,9 @@ typedef struct {
 } sblock_t;
 
 /* ---- formats and memory (d3d9.c) ---- */
+void ui_preload(void);
+const uint8_t *ui_detail(const res_t *r);
+float    ship_material(const dev_t_ *d, uint32_t *cull);
 int      block_bytes(uint32_t format);          /* a compressed format's 4x4 block, else 0 */
 int      bits_per_pixel(uint32_t format);
 uint32_t level_dim(uint32_t d, uint32_t level);
@@ -112,6 +116,9 @@ uint32_t level_mem(res_t *r, uint32_t level, uint32_t face, uint32_t *pitch, uin
 
 /* ---- the GPU (d3d9_metal.m, d3d9_vulkan.c) -------------------------------------------------- */
 int  gpu_available(void);
+#ifdef __APPLE__
+void gpu_prepare_shader(uint32_t obj);
+#endif
 void gpu_device(dev_t_ *d);                        /* after CreateDevice and Reset */
 void gpu_clear(dev_t_ *d, uint32_t nrects, uint32_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil);
 /* A draw: indexed (from d->indices) or not, from the streams, or (up) from

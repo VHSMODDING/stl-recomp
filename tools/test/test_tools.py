@@ -387,9 +387,15 @@ class Languages(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp)
             (game / 'ui').mkdir()
+            video = game / 'ui/graphicsSettings.xml'
+            video.write_text("""
+                <Root><Children><StandardButton name="Previous">
+                  <Properties><Region/><Navigation/></Properties>
+                  <Events><Click><SYSTEM_SET_LOOP_CONTEXT>Pop</SYSTEM_SET_LOOP_CONTEXT></Click></Events>
+                </StandardButton></Children></Root>""")
             settings = game / 'ui/gameSettings.xml'
             settings.write_text("""
-                <Root><StandardButton name="Previous"><Properties><Navigation>
+                <Root><StandardButton name="Previous"><Properties><Region/><Navigation>
                     <up>YAxisInversionSetting</up></Navigation></Properties></StandardButton>
                 <Children>
                   <StandardContainer name="TutorialSelectionCont">
@@ -407,6 +413,10 @@ class Languages(unittest.TestCase):
                 </Children></Root>""")
             source = settings.read_bytes()
             original = b'<Root><Entry id="GUI_MAIN_CREDITS">CREDITS</Entry><Entry id="MOD">Custom</Entry></Root>'
+            original = original.replace(b'</Root>', (
+                b'<Entry id="GUI_MP_GAME_TYPE_DM">Death Match</Entry>'
+                b'<Entry id="MP_DEFAULT_GAME_NAME_LEFT"/>'
+                b'<Entry id="MP_DEFAULT_GAME_NAME_RIGHT">Game</Entry></Root>'))
             for table in languages.TABLES:
                 (game / (table+'_EN.xml')).write_bytes(original)
             languages.generate(game)
@@ -414,8 +424,19 @@ class Languages(unittest.TestCase):
             for table in languages.TABLES:
                 self.assertEqual((game / (table+'_EN.xml')).read_bytes(), original)
                 entries = ET.parse(game / (table+'_FR.xml')).getroot()
-                self.assertEqual([x.text for x in entries], ['CRÉDITS', 'Custom'])
+                self.assertEqual([x.text for x in entries], ['CRÉDITS', 'Custom', 'Partie à mort', 'Partie de ', None])
             self.assertEqual(settings.read_bytes(), source)
+            for name in languages.GRAPHICS:
+                tree = ET.parse(game / name)
+                self.assertIsNotNone(tree.find(".//StandardButton[@name='GfxOpen']/Events/Click/STL_GFX_OPEN"))
+                panel = tree.find(".//StandardContainer[@name='GraphicsPanel']")
+                names = {node.get('name') for node in panel.find('Children')}
+                for nav in panel.findall('.//Navigation'):
+                    self.assertTrue(all(d.text in names for d in nav))
+                for cmd in ('FULL', 'APPLY', 'PROFILE_L', 'PROFILE_R', 'RATE_L', 'RATE_R', 'AA', 'PRELOAD', 'LOD'):
+                    self.assertIsNotNone(panel.find('.//Click/STL_GFX_' + cmd))
+                self.assertEqual(panel.find(".//StandardButton[@name='GfxFULL']/Properties").get('label'),
+                                 'STLVALG0F' if name.endswith('_fr.xml') else 'STLVALG0E')
             for (active, selected), name in languages.MENUS.items():
                 codes = ('EN', 'FR') if selected == 'en' else ('FR', 'EN')
                 root = ET.parse(game / name)
@@ -427,7 +448,21 @@ class Languages(unittest.TestCase):
                 title = root.find(".//StandardPureText[@name='LanguageTitle']/Properties")
                 self.assertEqual(title.get('label'), 'Langue' if active == 'fr' else 'Language')
                 self.assertEqual(selector.find('Properties/Navigation/up').text, 'YAxisInversionSetting')
-                self.assertEqual(selector.find('Properties/Navigation/down').text, 'Previous')
+                self.assertEqual(selector.find('Properties/Navigation/down').text, 'Bindings')
+                button = root.find(".//StandardButton[@name='Bindings']")
+                self.assertIsNotNone(button.find('Events/Click/STL_BINDINGS'))
+                panel = root.find(".//StandardContainer[@name='BindingsPanel']")
+                self.assertEqual(panel.find('Properties').get('visible'), 'false')
+                names = {node.get('name') for node in panel.find('Children')}
+                for nav in panel.findall('.//Navigation'):
+                    self.assertTrue(all(direction.text in names for direction in nav))
+                for i in range(8):
+                    row = panel.find(f".//StandardButton[@name='Bind{i}']")
+                    self.assertEqual(row.get('template'), 'MenuButtonMed')
+                    self.assertEqual(row.find('Properties').get('label'), f'STLVALK{i}')
+                    self.assertIsNotNone(row.find(f'Events/Click/STL_BIND_ROW{i}'))
+                self.assertEqual(button.find('Properties/Navigation/up').text, 'LanguageSelection')
+                self.assertEqual(button.find('Properties/Navigation/down').text, 'Previous')
                 items = selector.find('Children')
                 self.assertEqual(len(items), 2)
                 for i, code in enumerate(codes):

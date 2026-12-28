@@ -1,5 +1,5 @@
 /*
- * Star Trek: Legacy - the native host, for macOS (and later Linux).
+ * Star Trek: Legacy - the native host, for macOS, Linux and Windows.
  *
  * The lifted C of the game's modules (run_lift.py) on pcrecomp's
  * runtime/win32hle: Legacy.exe, d3dx9_27.dll and the Visual C++ 7.1
@@ -18,6 +18,7 @@
 #include <string.h>
 #include <signal.h>
 #include <unistd.h>
+#include "preferences.h"
 #include <limits.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -26,13 +27,23 @@
 #include "host.h"
 #include "stl.h"
 #include "language.h"
+#include "bindings.h"
+#include "graphics.h"
+#include "retina.h"
+#ifdef _WIN32
+#include <SDL2/SDL.h>
+#endif
+#include "d3d9_int.h"
+#ifndef HLE_HOST_ABS
+#define HLE_HOST_ABS(p) ((p)[0] == '/')
+#endif
 
 #define HKLM 0x80000002u
 
 int stl_verbose;
 int stl_headless;
 #define g_headless stl_headless
-static int g_windowed;
+static int g_windowed = -1;
 static int g_free_mouse;                 /* --free-mouse: the pointer may leave the picture */
 static int g_no_pad;                     /* --no-pad: game controllers left alone */
 
@@ -112,7 +123,13 @@ static void shown(const uint8_t *px, int w, int h, int pitch, int bpp) {
 }
 
 void stl_pump(void) {
-    if (stl_main_thread()) hle_screen_pump();
+    if (stl_main_thread()) {
+        graphics_pump();
+        /* Legacy draws the fleet pointer. Keep SDL in
+         * absolute mode here, without requesting a second system arrow. */
+        if (!g_free_mouse) hle_screen_confine(stl_fleet_cursor() ? 0 : 1);
+        hle_screen_pump();
+    }
 }
 
 /* What the installer leaves in the registry (Star Trek Legacy.msi's
@@ -142,6 +159,7 @@ static void report(const char *why) {
 
 static void on_exit_summary(int code) { (void)code; stl_d3d9_summary(); }
 
+#ifndef _WIN32
 static void on_fault(int sig, siginfo_t *si, void *uc) {
     static volatile int once;
     (void)uc;
@@ -157,6 +175,8 @@ static void on_fault(int sig, siginfo_t *si, void *uc) {
     fflush(stderr);
     _exit(3);
 }
+
+#endif
 
 static void *watchdog(void *arg) {
     (void)arg;
@@ -195,26 +215,59 @@ static void bind_save_menus(uint32_t base, uint32_t span) {
  * --resolution options forgets it (the game's own again), and a mode chosen
  * in the game's Video options is kept there too (stl_mode_used). */
 static char g_mode_file[PATH_MAX + 32];
-static void mode_write(const char *v) {
-    if (!g_mode_file[0]) return;
-    if (!v) { unlink(g_mode_file); return; }
-    FILE *f = fopen(g_mode_file, "w");
-    if (f) fprintf(f, "%s\n", v), fclose(f);
+static char saved_mode[64];
+const char *stl_mode_name(void) { return saved_mode; }
+int stl_write_mode(const char *v) {
+    if (!g_mode_file[0] || strlen(v) >= sizeof saved_mode) return 0;
+    char tmp[sizeof g_mode_file + 16];
+    snprintf(tmp, sizeof tmp, "%s.XXXXXX", g_mode_file);
+    int fd = mkstemp(tmp);
+    if (fd < 0) return 0;
+    char line[sizeof saved_mode + 2];
+    int n = snprintf(line, sizeof line, "%s\n", v);
+    int written = write(fd, line, n) == n ? n : -1;
+    if (close(fd) || written < 0 || replace_preference(tmp, g_mode_file)) { unlink(tmp); return 0; }
+    snprintf(saved_mode, sizeof saved_mode, "%s", v);
+    return 1;
+}
+static uint32_t auto_w, auto_h;
+static int automatic_mode(const char *v) {
+    return !strcmp(v, "performance") || !strcmp(v, "retina") || !strcmp(v, "hd");
 }
 static int mode_valid(const char *v) {
     unsigned w, h;
-    return v && (!strcmp(v, "native") || (sscanf(v, "%ux%u", &w, &h) == 2 && w >= 640 && h >= 480 && w <= 7680 && h <= 4320));
+    return v && (automatic_mode(v) || !strcmp(v, "native") || (sscanf(v, "%ux%u", &w, &h) == 2 && w >= 640 && h >= 480 && w <= 7680 && h <= 4320));
+}
+static char mode[64];
+static void mode_init(void) {
+    FILE *f = g_mode_file[0] ? fopen(g_mode_file, "r") : NULL;
+    if (f) {
+        if (!fgets(mode, sizeof mode, f)) mode[0] = 0;
+        fclose(f);
+        mode[strcspn(mode, "\r\n")] = 0;
+    }
+#if defined(__APPLE__) || defined(_WIN32)
+    else if (!g_headless) strcpy(mode, "retina");
+#endif
+    if (!g_headless && automatic_mode(mode)) {
+        int limit = !strcmp(mode, "performance") ? 2 : !strcmp(mode, "hd");
+#ifdef __APPLE__
+        stl_retina_setup(hle_screen_sdl_window(), limit, &auto_w, &auto_h);
+#else
+        int w, h;
+        if (hle_screen_desktop(&w, &h)) stl_render_size(w, h, limit, &auto_w, &auto_h);
+#endif
+    }
 }
 int stl_mode(uint32_t *w, uint32_t *h) {
-    char v[64] = { 0 };
-    FILE *f = g_mode_file[0] ? fopen(g_mode_file, "r") : NULL;
-    if (!f) return 0;
-    if (!fgets(v, sizeof v, f)) v[0] = 0;
-    fclose(f);
-    v[strcspn(v, "\r\n")] = 0;
+    const char *v = mode;
+    if (automatic_mode(v) && auto_w && auto_h) {
+        *w = auto_w, *h = auto_h;
+        return 1;
+    }
     if (!mode_valid(v)) return 0;
     int dw = 0, dh = 0;
-    if (!strcmp(v, "native")) {
+    if (automatic_mode(v) || !strcmp(v, "native")) {
         if (!hle_screen_desktop(&dw, &dh) || dw < 640 || dh < 480) return 0;   /* headless: the game's own */
         *w = (uint32_t)dw, *h = (uint32_t)dh;
         return 1;
@@ -225,9 +278,8 @@ int stl_mode(uint32_t *w, uint32_t *h) {
     return 1;
 }
 void stl_mode_used(uint32_t w, uint32_t h) {
-    char v[32];
-    snprintf(v, sizeof v, "%ux%u", w, h);
-    mode_write(v);
+    snprintf(mode, sizeof mode, "%ux%u", w, h);
+    stl_write_mode(mode);
 }
 
 static void usage(void) {
@@ -236,8 +288,8 @@ static void usage(void) {
            "  --game DIR   the game folder (default: game)\n"
            "  --language en|fr   override text language for this run\n"
            "  --headless   no window, no sound device\n"
-           "  --resolution WxH|native|options   the display mode, kept for later runs (options: the game's own)\n"
-           "  --windowed   in a window (F11 toggles); --free-mouse: the mouse is not held in the picture\n"
+           "  --resolution WxH|retina|hd|performance|native|options   the display mode, kept for later runs (options: the game's own)\n"
+           "  --windowed / --fullscreen   initial window mode (F11 toggles); --free-mouse: the mouse is not held in the picture\n"
            "  --no-pad     game controllers left alone (else the first is the game's, as an Xbox 360 pad)\n"
            "  --shot FILE.bmp [--shot-after S] [--shot-every S]   the screen, S seconds in (default 10), and again\n"
            "  --watchdog S stop after S seconds, saying where the game was\n"
@@ -268,13 +320,14 @@ __attribute__((visibility("default"))) int stl_main(int argc, char **argv) {
         }
         else if (!strcmp(argv[i], "--headless")) g_headless = 1;
         else if (!strcmp(argv[i], "--windowed")) g_windowed = 1;
+        else if (!strcmp(argv[i], "--fullscreen")) g_windowed = 0;
         else if (!strcmp(argv[i], "--free-mouse")) g_free_mouse = 1;
         else if (!strcmp(argv[i], "--no-pad")) g_no_pad = 1;
         else if (!strcmp(argv[i], "--shot") && i + 1 < argc) {
             static char path[PATH_MAX];
             const char *s = argv[++i];
             /* absolute: the game runs in its own folder */
-            if (s[0] != '/' && getcwd(path, sizeof path)) snprintf(path + strlen(path), sizeof path - strlen(path), "/%s", s);
+            if (!HLE_HOST_ABS(s) && getcwd(path, sizeof path)) snprintf(path + strlen(path), sizeof path - strlen(path), "/%s", s);
             else snprintf(path, sizeof path, "%s", s);
             g_shot = path;
         }
@@ -283,7 +336,7 @@ __attribute__((visibility("default"))) int stl_main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--resolution") && i + 1 < argc) {
             resolution = argv[++i];
             if (strcmp(resolution, "options") && !mode_valid(resolution)) {
-                fprintf(stderr, "--resolution: WxH (640x480 up), native or options, not %s\n", resolution);
+                fprintf(stderr, "--resolution: WxH (640x480 up), retina, hd, performance, native or options, not %s\n", resolution);
                 return 1;
             }
         }
@@ -297,6 +350,7 @@ __attribute__((visibility("default"))) int stl_main(int argc, char **argv) {
     char game_full[PATH_MAX];
     if (!realpath(game, game_full)) { fprintf(stderr, "no game folder at %s\n", game); return 1; }
 
+#ifndef _WIN32
     {   /* faults report on their own stack: a guest stack overflow is one */
         static uint8_t alt[1 << 16];
         stack_t ss = { .ss_sp = alt, .ss_size = sizeof alt };
@@ -311,6 +365,10 @@ __attribute__((visibility("default"))) int stl_main(int argc, char **argv) {
         sigaction(SIGILL, &sa, NULL);
     }
 
+#else
+    SDL_SetMainReady();
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+#endif
     win32hle_register(stl_shims);        /* first: the game's own answers win */
     win32hle_register(stl_d3d9_shims);
     win32hle_register(stl_wide_shims);
@@ -318,10 +376,10 @@ __attribute__((visibility("default"))) int stl_main(int argc, char **argv) {
     recomp_host_init();
     seed_registry();
     hle_set_drive('C', game_full);
+    static char user[PATH_MAX];
     {   /* the user's folders (SHGetFolderPathA): drive U:, beside the game */
         /* Resolve relative profile paths before chdir(game_full). Otherwise
          * settings and campaign files can end up under different roots. */
-        static char user[PATH_MAX];
         char sibling[PATH_MAX + 8];
         const char *path = getenv("STL_USER");
         if (!path || !*path) {
@@ -330,7 +388,7 @@ __attribute__((visibility("default"))) int stl_main(int argc, char **argv) {
             path = sibling;
         }
         if ((mkdir(path, 0755) && errno != EEXIST) || !realpath(path, user) ||
-            access(user, R_OK | W_OK | X_OK)) {
+            access(user, R_OK | W_OK)) {
             fprintf(stderr, "cannot access user folder %s: %s\n", path, strerror(errno));
             return 1;
         }
@@ -340,9 +398,11 @@ __attribute__((visibility("default"))) int stl_main(int argc, char **argv) {
             return 1;
         }
         stl_set_user_root(user);
+        bindings_init(user);
+        g_windowed = graphics_init(user, g_windowed);
         stl_language_init(user, language);
         snprintf(g_mode_file, sizeof g_mode_file, "%s/resolution.txt", user);
-        if (resolution) mode_write(strcmp(resolution, "options") ? resolution : NULL);
+        if (resolution) stl_write_mode(resolution);
     }
     printf(STL_TITLE " recomp host\n  lifted functions in dispatch: %u\n", recomp_dispatch_count);
 
@@ -362,10 +422,26 @@ __attribute__((visibility("default"))) int stl_main(int argc, char **argv) {
     /* The game takes its mouse non-exclusively, draws its own cursor and
      * turns the camera by DirectInput's relative axes: give it the mouse's
      * movement, past the window's edge, as Windows does. */
-    if (!g_free_mouse) hle_dinput_relative_shared(1);
+    if (!g_free_mouse) {
+        hle_dinput_relative_shared(1);
+        hle_screen_confine(1);
+    }
     else hle_screen_confine(0);                         /* the pointer goes where it likes; the camera stops at the edge */
     if (hle_screen_open(STL_TITLE, !g_windowed, g_headless) != 0) return 1;
-    if (!g_no_pad) stl_pad_start();                     /* before the game looks for one */
+#ifdef _WIN32
+    if (!g_headless && !gpu_available()) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, STL_TITLE,
+            "Vulkan 1.3 initialization failed. Check your GPU driver and shaderc DLL.\n"
+            "Échec de Vulkan 1.3. Vérifiez le pilote graphique et la DLL shaderc.",
+            hle_screen_sdl_window());
+        return 1;
+    }
+#endif
+    if (graphics_preload()) ui_preload();
+    hle_screen_settings_hook = graphics_screen_changed;
+    mode_init();
+    snprintf(saved_mode, sizeof saved_mode, "%s", *mode ? mode : "options");
+    if (!g_no_pad) stl_pad_start(user);                     /* before the game looks for one */
     /* The game pumps its window's messages on a thread of its own, and
      * AppKit takes events on the main thread only: SDL is pumped there (at
      * each Present, d3d9.c, and when the main thread waits for messages

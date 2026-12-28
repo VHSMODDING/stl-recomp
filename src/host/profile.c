@@ -1,3 +1,7 @@
+#ifdef _WIN32
+/* The optional profiler samples POSIX signal contexts. */
+void stl_profile_frame(void) {}
+#else
 /*
  * profile.c - STL_PROFILE=N: a sampling profiler. Every millisecond of the
  * game's thread's CPU time (the thread that presents; SIGPROF from a timer
@@ -222,3 +226,5 @@ void stl_profile_frame(void) {
     pthread_t t;
     if (pthread_create(&t, NULL, reporter, NULL) == 0) pthread_detach(t);
 }
+
+#endif

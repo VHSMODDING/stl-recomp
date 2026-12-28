@@ -613,11 +613,22 @@ static size_t instruction(tr *t, size_t at) {
 static void head(tr *t, sb *o) {
     sb_add(o, "#include <metal_stdlib>\nusing namespace metal;\n\n");
     sb_add(o, "struct dxso_params { float2 half_pixel; float alpha_ref; uint alpha_func; float4 fog_color; "
-              "uint fog_enable; float start, end, density; };\n");
+              "uint fog_enable; float start, end, density, emission; };\n");
     sb_add(o, "struct dxso_varyings {\n    float4 pos [[position]];\n    float4 d0 [[user(d0)]];\n    float4 d1 [[user(d1)]];\n");
     for (int i = 0; i < 8; i++) sb_add(o, "    float4 t%d [[user(t%d)]];\n", i, i);
     sb_add(o, "    float fog [[user(fog)]];\n};\n\n");
     (void)t;
+}
+
+/* Same scalar math in MSL and GLSL. Isolate saturated blue strips and
+ * red collectors, retaining neutral windows, alpha and white highlights. */
+static void engine_lights(sb *o) {
+    sb_add(o, "    if (P.emission > 0.0) {\n"
+              "        float blue = smoothstep(0.10, 0.42, col.b - max(col.r, col.g*0.76));\n"
+              "        float red = smoothstep(0.16, 0.55, col.r - max(col.b, col.g));\n"
+              "        float gain = P.emission * (blue + 0.65*red);\n"
+              "        col.rgb += col.rgb * gain * clamp(1.0 - col.rgb, 0.0, 1.0);\n"
+              "    }\n");
 }
 
 static void metal_finish(sb *o) {
@@ -714,6 +725,7 @@ static int pixel(tr *t, sb *o) {
     sb_add(o, "%s", t->body.p ? t->body.p : "");
     if (sm1) sb_add(o, "    o_c[0] = r[0];                                 /* ps_1_x: r0 is the colour */\n");
     sb_add(o, "    float4 col = o_c[0];\n");
+    engine_lights(o);
     metal_finish(o);
     sb_add(o, "    dxso_out out;\n    out.c0 = col;\n");
     for (int i = 1; i < ncol; i++) sb_add(o, "    out.c%d = o_c[%d];\n", i, i);
@@ -776,7 +788,7 @@ static void glsl_head(tr *t, sb *o) {
     sb_add(o, "layout(set = 0, binding = %d, std140) uniform dxso_%s_ci { ivec4 ci[16]; };\n", b + 1, st);
     sb_add(o, "layout(set = 0, binding = %d, std140) uniform dxso_%s_cb { uvec4 cb4[4]; };\n", b + 2, st);
     sb_add(o, "layout(set = 0, binding = %d, std140) uniform dxso_%s_params {\n"
-              "    vec2 half_pixel; float alpha_ref; uint alpha_func; vec4 fog_color; uint fog_enable; uint pad0, pad1, pad2;\n"
+              "    vec2 half_pixel; float alpha_ref; uint alpha_func; vec4 fog_color; uint fog_enable; float start, end, density, emission;\n"
               "} P;\n\n", b + 3, st);
     const char *dir = t->ps ? "in" : "out";
     sb_add(o, "layout(location = 0) %s vec4 dx_d0;\nlayout(location = 1) %s vec4 dx_d1;\n", dir, dir);
@@ -835,6 +847,7 @@ static void glsl_pixel(tr *t, sb *o, const char *body) {
     sb_add(o, "%s", body);
     if (sm1) sb_add(o, "    o_c[0] = r[0];                                 /* ps_1_x: r0 is the colour */\n");
     sb_add(o, "    vec4 col = o_c[0];\n");
+    engine_lights(o);
     sb_add(o, "    switch (int(P.alpha_func)) {                   /* the alpha test (D3DCMP_*) */\n"
               "    case 1: discard;\n"
               "    case 2: if (!(col.a <  P.alpha_ref)) discard; break;\n"
@@ -844,7 +857,13 @@ static void glsl_pixel(tr *t, sb *o, const char *body) {
               "    case 6: if (!(col.a != P.alpha_ref)) discard; break;\n"
               "    case 7: if (!(col.a >= P.alpha_ref)) discard; break;\n"
               "    default: break;\n    }\n");
-    sb_add(o, "    if (P.fog_enable != 0u) col.rgb = mix(P.fog_color.rgb, col.rgb, saturate(dx_fog));\n");
+    sb_add(o, "    if (P.fog_enable != 0u) {\n"
+              "        float f = dx_fog, z = gl_FragCoord.z, x = P.density * z;\n"
+              "        if (P.fog_enable == 2u) f = exp(-x);\n"
+              "        if (P.fog_enable == 3u) f = exp(-x*x);\n"
+              "        if (P.fog_enable == 4u) f = P.end == P.start ? float(z <= P.end) : (P.end-z)/(P.end-P.start);\n"
+              "        col.rgb = mix(P.fog_color.rgb, col.rgb, saturate(f));\n"
+              "    }\n");
     sb_add(o, "    dx_c0 = col;\n");
     for (int i = 1; i < ncol; i++) sb_add(o, "    dx_c%d = o_c[%d];\n", i, i);
     if (t->uses_depth_out) sb_add(o, "    gl_FragDepth = o_depth;\n");
